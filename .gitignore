@@ -1,0 +1,9 @@
+node_modules/
+.scratch/
+.runtime/
+.omni/
+**/.tmp-*/
+*.log
+.env
+.env.*
+!.env.example

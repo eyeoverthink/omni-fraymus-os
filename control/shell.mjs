@@ -1,0 +1,266 @@
+// Shell command classification for the approval gate.
+//
+// Fail closed: a command runs without asking only when every part of it is
+// understood and known to be read-only. Anything the tokenizer cannot follow
+// (substitution, subshells, here-documents, more than one line, unbalanced
+// quotes) asks. The point is not to recognise every dangerous command, which
+// cannot be done; it is to recognise the safe ones and ask about the rest.
+//
+// The "hardline" refusals (deleting the root, system or home directories,
+// formatting a disk, writing to a raw block device, a fork bomb, killing every
+// process, shutting the machine down) follow the list in Hermes Agent's
+// approval/detection/patterns.py (MIT, Copyright (c) 2025 Nous Research). They
+// are refused even with the owner's approval: no approval makes them safe.
+
+const OPERATORS = new Set([";", "&&", "||", "|", "&"]);
+
+// Programs that only read. Some take an argument that would make them write
+// (sed -i, sort -o, find -delete); those are checked by JUDGES below.
+const READ_ONLY = new Set([
+  "cat", "head", "tail", "wc", "ls", "pwd", "echo", "printf", "date", "whoami", "id", "uname",
+  "grep", "egrep", "fgrep", "rg", "find", "sort", "uniq", "cut", "tr", "sed", "awk", "nl", "tac",
+  "diff", "cmp", "file", "stat", "du", "df", "basename", "dirname", "realpath", "readlink",
+  "sha256sum", "sha1sum", "md5sum", "b2sum", "base64", "xxd", "od", "hexdump", "strings",
+  "jq", "yq", "column", "fold", "fmt", "paste", "join", "comm", "expand", "unexpand", "rev",
+  "true", "false", "test", "[", "seq", "env", "printenv", "which", "type", "tree",
+  "ffprobe", "identify", "python3 --version", "node --version",
+]);
+
+// Wrappers whose inner command is what runs.
+const WRAPPERS = new Set(["timeout", "nice", "nohup", "time", "stdbuf", "env"]);
+
+// Argument judges: return a reason string when the call writes or reaches out.
+const JUDGES = {
+  sed: (args) => args.some((a) => a === "-i" || a.startsWith("-i") || a === "--in-place" || a.startsWith("--in-place"))
+    ? "sed -i edits files in place" : (args.some((a) => /(^|;)\s*[wWe]\b|\/w\s/.test(a)) ? "sed script writes a file or runs a command" : null),
+  sort: (args) => args.some((a) => a === "-o" || a.startsWith("--output")) ? "sort -o writes a file" : null,
+  find: (args) => args.find((a) => ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"].includes(a))
+    ? "find with an action that writes or runs commands" : null,
+  awk: (args) => args.some((a) => /system\s*\(|\|\s*"|>\s*"|print[^;]*>|getline/.test(a)) ? "awk program runs commands or writes files" : null,
+  tree: (args) => args.some((a) => a === "-o") ? "tree -o writes a file" : null,
+  env: (args) => args.length ? null : null,
+};
+
+// ---- tokenizer -------------------------------------------------------------
+
+/**
+ * Split a command line into words and operators, honouring single and double
+ * quotes and backslash escapes. Returns { tokens, complex } where `complex` is
+ * a reason string if the line uses anything this classifier does not follow.
+ */
+export function tokenize(line) {
+  if (typeof line !== "string") return { tokens: [], complex: "not a string" };
+  if (/[\r\n]/.test(line.trim())) return { tokens: [], complex: "more than one line" };
+  const tokens = [];
+  let word = "";
+  let inWord = false;
+  let i = 0;
+  const push = () => { if (inWord) { tokens.push({ type: "word", value: word }); word = ""; inWord = false; } };
+  while (i < line.length) {
+    const c = line[i];
+    if (c === "'") {
+      const end = line.indexOf("'", i + 1);
+      if (end < 0) return { tokens: [], complex: "unbalanced quote" };
+      word += line.slice(i + 1, end); inWord = true; i = end + 1; continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      let chunk = "";
+      while (j < line.length && line[j] !== '"') {
+        if (line[j] === "\\" && j + 1 < line.length) { chunk += line[j + 1]; j += 2; continue; }
+        if (line[j] === "$" || line[j] === "`") return { tokens: [], complex: "expansion inside double quotes" };
+        chunk += line[j]; j++;
+      }
+      if (j >= line.length) return { tokens: [], complex: "unbalanced quote" };
+      word += chunk; inWord = true; i = j + 1; continue;
+    }
+    if (c === "\\") {
+      if (i + 1 >= line.length) return { tokens: [], complex: "trailing backslash" };
+      word += line[i + 1]; inWord = true; i += 2; continue;
+    }
+    if (c === "$" || c === "`") return { tokens: [], complex: "variable or command substitution" };
+    if (c === "(" || c === ")" || c === "{" || c === "}") return { tokens: [], complex: "subshell or group" };
+    if (c === "<") {
+      if (line[i + 1] === "<") return { tokens: [], complex: "here-document" };
+      if (line[i + 1] === "(") return { tokens: [], complex: "process substitution" };
+      push(); tokens.push({ type: "redirect", value: "<" }); i += 1; continue;
+    }
+    if (c === ">") {
+      push();
+      const op = line[i + 1] === ">" ? ">>" : ">";
+      tokens.push({ type: "redirect", value: op }); i += op.length; continue;
+    }
+    if (/\s/.test(c)) { push(); i++; continue; }
+    const two = line.slice(i, i + 2);
+    if (two === "&&" || two === "||") { push(); tokens.push({ type: "op", value: two }); i += 2; continue; }
+    if (c === ";" || c === "|" || c === "&") {
+      if (c === "&" && /^\d$/.test(word) === false && line[i + 1] === ">") return { tokens: [], complex: "redirect form" };
+      push(); tokens.push({ type: "op", value: c }); i += 1; continue;
+    }
+    if (c === "*" || c === "?" || c === "[") { word += c; inWord = true; i++; continue; }
+    word += c; inWord = true; i++;
+  }
+  push();
+  return { tokens, complex: null };
+}
+
+/** Split tokens into simple commands: [{ words, redirects }]. */
+export function simpleCommands(tokens) {
+  const out = [];
+  let current = { words: [], redirects: [] };
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type === "op") {
+      if (current.words.length || current.redirects.length) out.push(current);
+      current = { words: [], redirects: [] };
+      continue;
+    }
+    if (t.type === "redirect") {
+      const target = tokens[i + 1];
+      current.redirects.push({ op: t.value, target: target?.type === "word" ? target.value : null });
+      if (target?.type === "word") i++;
+      continue;
+    }
+    current.words.push(t.value);
+  }
+  if (current.words.length || current.redirects.length) out.push(current);
+  return out;
+}
+
+// ---- hardline floor --------------------------------------------------------
+
+const SYSTEM_DIRS = ["/", "/home", "/root", "/etc", "/usr", "/var", "/bin", "/sbin", "/boot", "/lib", "/lib64", "/opt", "/srv", "/sys", "/proc", "/dev"];
+
+function normalisePath(p) {
+  let s = p.replace(/\/+/g, "/");
+  const parts = [];
+  for (const seg of s.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") { parts.pop(); continue; }
+    parts.push(seg);
+  }
+  return (s.startsWith("/") ? "/" : "") + parts.join("/");
+}
+
+function isDangerousDeleteTarget(arg) {
+  if (arg === "~" || arg === "~/" || arg === "~/*" || arg.startsWith("$HOME")) return "the home directory";
+  if (/^[a-zA-Z]:[\\/]?\**$/.test(arg)) return "a drive root";
+  if (!arg.startsWith("/")) return null;
+  const bare = arg.replace(/\/\*$/, "").replace(/\*$/, "");
+  const n = normalisePath(bare) || "/";
+  if (n === "/") return "the root filesystem";
+  if (SYSTEM_DIRS.includes(n)) return `the system directory ${n}`;
+  return null;
+}
+
+/** Refusals that hold even with approval. Returns a reason or null. */
+export function hardline(cmd) {
+  // what actually runs: past leading VAR=value assignments and wrappers (env, timeout, nice ...)
+  let words = cmd.words.slice();
+  while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words = words.slice(1);
+  words = unwrap(words);
+  if (words[0] === "sudo" || words[0] === "doas") words = unwrap(words.slice(1).filter((w, i, a) => !(i === 0 && w.startsWith("-"))));
+  const [prog, ...args] = words;
+  if (!prog) return null;
+  const name = prog.replace(/\.exe$/i, "").split("/").pop();
+  if (name === "rm") {
+    const recursive = args.some((a) => /^-[a-zA-Z]*[rR]/.test(a) || a === "--recursive");
+    if (recursive) for (const a of args) { if (a.startsWith("-")) continue; const what = isDangerousDeleteTarget(a); if (what) return `recursive delete of ${what}`; }
+  }
+  if (/^mkfs(\.[a-z0-9]+)?$/.test(name)) return "formatting a filesystem";
+  if (name === "dd" && args.some((a) => /^of=\/dev\/(sd|nvme|hd|mmcblk|vd|xvd)/.test(a))) return "dd to a raw block device";
+  if (name === "kill" && args.some((a) => a === "-1")) return "killing every process";
+  if (["shutdown", "reboot", "halt", "poweroff"].includes(name)) return "shutting the system down";
+  if ((name === "init" || name === "telinit") && args.some((a) => a === "0" || a === "6")) return "shutting the system down";
+  if (name === "systemctl" && args.some((a) => ["poweroff", "reboot", "halt", "kexec"].includes(a))) return "shutting the system down";
+  for (const r of cmd.redirects) if (r.target && /^\/dev\/(sd|nvme|hd|mmcblk|vd|xvd)/.test(r.target)) return "writing to a raw block device";
+  return null;
+}
+
+const FORK_BOMB = /:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/;
+
+// ---- floors (always ask, whatever the mode) ---------------------------------
+
+const PUSH_PROGRAMS = {
+  git: (args) => args.includes("push") ? "git push" : null,
+  gh: (args) => (args[0] === "pr" && ["create", "merge"].includes(args[1])) || args[0] === "release" || (args[0] === "repo" && ["create", "delete"].includes(args[1])) ? `gh ${args.slice(0, 2).join(" ")}` : null,
+  npm: (args) => args.includes("publish") ? "npm publish" : null,
+  pnpm: (args) => args.includes("publish") ? "pnpm publish" : null,
+  yarn: (args) => args.includes("publish") ? "yarn publish" : null,
+  cargo: (args) => args.includes("publish") ? "cargo publish" : null,
+  twine: (args) => args.includes("upload") ? "twine upload" : null,
+  vercel: (args) => args.includes("--prod") || args.includes("deploy") ? "vercel deploy" : null,
+  netlify: (args) => args.includes("deploy") ? "netlify deploy" : null,
+  docker: (args) => args.includes("push") ? "docker push" : null,
+  kubectl: (args) => ["apply", "delete", "rollout", "scale"].some((v) => args.includes(v)) ? `kubectl ${args[0]}` : null,
+  terraform: (args) => ["apply", "destroy"].some((v) => args.includes(v)) ? `terraform ${args[0]}` : null,
+};
+
+const PAYMENT_HOSTS = /\b(api\.stripe\.com|api\.paypal\.com|api-m\.paypal\.com|checkout\.|\.braintreegateway\.com|api\.squareup\.com|coinbase\.com|api\.wise\.com)\b/i;
+
+/** Floor classes: always ask, never covered by a grant. Returns { floor, reason } or null. */
+export function floor(cmd) {
+  let words = cmd.words.slice();
+  while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words = words.slice(1);
+  words = unwrap(words);
+  if (words[0] === "sudo" || words[0] === "doas") words = unwrap(words.slice(1));
+  const [prog, ...args] = words;
+  if (!prog) return null;
+  const name = prog.split("/").pop();
+  const push = PUSH_PROGRAMS[name]?.(args);
+  if (push) return { floor: "publish", reason: `${push} publishes outside this machine` };
+  if (["curl", "wget", "http", "httpie"].includes(name) && args.some((a) => PAYMENT_HOSTS.test(a))) return { floor: "spend", reason: "a call to a payment service" };
+  return null;
+}
+
+// ---- classification --------------------------------------------------------
+
+function unwrap(words) {
+  let w = words.slice();
+  for (let guard = 0; guard < 5 && w.length; guard++) {
+    const name = w[0].split("/").pop();
+    if (!WRAPPERS.has(name)) break;
+    w = w.slice(1);
+    // drop the wrapper's own options and arguments (timeout DURATION, env VAR=x, nice -n N)
+    while (w.length && (w[0].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]) || /^\d+(\.\d+)?[smhd]?$/.test(w[0]))) w = w.slice(1);
+  }
+  return w;
+}
+
+/**
+ * Classify one shell command line.
+ *
+ * Returns { decision: "allow" | "ask" | "refuse", reason, floor? , commands }:
+ *  - refuse: a hardline rule matched; no approval may run it.
+ *  - ask: anything not proven read-only, or a floor class (which also sets `floor`).
+ *  - allow: every simple command is a known read-only program with safe arguments,
+ *    and no output is redirected to a file.
+ */
+export function classifyShell(line) {
+  if (FORK_BOMB.test(String(line))) return { decision: "refuse", reason: "fork bomb" };
+  const { tokens, complex } = tokenize(line);
+  if (complex) return { decision: "ask", reason: `not followed by the classifier: ${complex}` };
+  const commands = simpleCommands(tokens);
+  if (!commands.length) return { decision: "ask", reason: "empty command" };
+  for (const cmd of commands) {
+    const h = hardline(cmd);
+    if (h) return { decision: "refuse", reason: h };
+  }
+  for (const cmd of commands) {
+    const f = floor(cmd);
+    if (f) return { decision: "ask", floor: f.floor, reason: f.reason };
+  }
+  const reasons = [];
+  for (const cmd of commands) {
+    if (cmd.redirects.some((r) => r.op === ">" || r.op === ">>")) { reasons.push("output is written to a file"); continue; }
+    const words = unwrap(cmd.words);
+    if (!words.length) { reasons.push("a wrapper with no command"); continue; }
+    const name = words[0].split("/").pop();
+    if (words[0].includes("/") && !words[0].startsWith("/usr/bin/") && !words[0].startsWith("/bin/")) { reasons.push(`runs a program by path (${words[0]})`); continue; }
+    if (!READ_ONLY.has(name)) { reasons.push(`${name} is not a known read-only program`); continue; }
+    const judged = JUDGES[name]?.(words.slice(1));
+    if (judged) reasons.push(judged);
+  }
+  if (reasons.length) return { decision: "ask", reason: reasons.join("; ") };
+  return { decision: "allow", reason: "read-only commands" };
+}

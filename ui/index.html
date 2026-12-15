@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Agentic OS Operator</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Operator navigation">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">◇</div>
+        <div>
+          <strong>Agentic OS</strong>
+          <span>operator console</span>
+        </div>
+      </div>
+      <nav id="nav" class="nav">
+        <button data-view="overview" class="active">Overview</button>
+        <button data-view="agents">Agents</button>
+        <button data-view="processes">Processes</button>
+        <button data-view="composer">Composer</button>
+        <button data-view="transmuter">Transmuter</button>
+        <button data-view="registry">Registry</button>
+        <button data-view="memory">Memory</button>
+        <button data-view="audit">Audit</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div id="connection" class="connection unknown">connecting…</div>
+        <div class="small muted">loopback only · evidence first</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="view-title">Overview</h1>
+          <p id="view-subtitle">Kernel, architecture, resources, and signed evidence.</p>
+        </div>
+        <div class="top-actions">
+          <button id="refresh" class="button secondary">Refresh</button>
+          <button id="verify-ledger" class="button primary">Verify ledger</button>
+        </div>
+      </header>
+
+      <div id="notice" class="notice hidden" role="status"></div>
+
+      <section id="view-overview" class="view active" aria-labelledby="overview-heading">
+        <div class="grid cards-4" id="boot-cards"></div>
+        <div class="grid two-col">
+          <article class="panel">
+            <div class="panel-head">
+              <h2 id="overview-heading">Architecture abstraction</h2>
+              <span class="pill">local-first</span>
+            </div>
+            <div id="architecture" class="kv-list"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head">
+              <h2>Resource observability</h2>
+              <span class="pill" id="uptime-pill">uptime —</span>
+            </div>
+            <div id="resources" class="metric-list"></div>
+          </article>
+        </div>
+        <article class="panel">
+          <div class="panel-head">
+            <h2>SSD-native storage plane</h2>
+            <span class="pill" id="nvme-pill">unverified</span>
+          </div>
+          <div id="nvme-telemetry" class="kv-list"></div>
+        </article>
+        <article class="panel">
+          <div class="panel-head">
+            <h2>System-call catalog</h2>
+            <span class="pill" id="tool-count">0 tools</span>
+          </div>
+          <div id="tool-catalog" class="tool-grid"></div>
+        </article>
+      </section>
+
+      <section id="view-agents" class="view" aria-labelledby="agents-heading">
+        <div class="grid two-col uneven">
+          <article class="panel">
+            <div class="panel-head"><h2 id="agents-heading">Registered agents</h2><span class="pill" id="agent-count">0</span></div>
+            <div id="agent-list" class="stack"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><h2>Register agent</h2><span class="pill write">write</span></div>
+            <form id="agent-form" class="form">
+              <label>Agent id<input name="id" required maxlength="100" placeholder="research-agent"></label>
+              <label>Role<input name="role" required maxlength="300" placeholder="domain specialist"></label>
+              <label>Description<textarea name="description" rows="4" maxlength="4000" placeholder="What this agent is accountable for"></textarea></label>
+              <label>Capabilities<input name="capabilities" placeholder="comma, separated, capabilities"></label>
+              <button class="button primary" type="submit">Register agent</button>
+            </form>
+          </article>
+        </div>
+      </section>
+
+      <section id="view-processes" class="view" aria-labelledby="processes-heading">
+        <div class="grid two-col uneven">
+          <article class="panel">
+            <div class="panel-head"><h2 id="processes-heading">Durable processes</h2><span class="pill" id="process-count">0</span></div>
+            <div class="filter-row">
+              <select id="process-filter" aria-label="Process status filter">
+                <option value="">all statuses</option>
+                <option value="queued">queued</option>
+                <option value="running">running</option>
+                <option value="completed">completed</option>
+                <option value="failed">failed</option>
+                <option value="cancelled">cancelled</option>
+              </select>
+              <button id="process-refresh" class="button secondary">Refresh processes</button>
+            </div>
+            <div id="process-list" class="stack process-list"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><h2>Submit process</h2><span class="pill write">write</span></div>
+            <form id="process-form" class="form">
+              <label>Kind
+                <select name="kind">
+                  <option value="support-diagnosis">support-diagnosis</option>
+                  <option value="completion-plan">completion-plan</option>
+                  <option value="reverse-engineering-intake">reverse-engineering-intake</option>
+                  <option value="custom">custom</option>
+                </select>
+              </label>
+              <label>Agent<input name="agent" maxlength="100" placeholder="baremetal-guide"></label>
+              <label>Payload<textarea name="payload" rows="6" maxlength="32000" required placeholder="Evidence pointer, task statement, or completion goal"></textarea></label>
+              <button class="button primary" type="submit">Submit durable task</button>
+            </form>
+            <div class="divider"></div>
+            <form id="workflow-process-form" class="form">
+              <h3>Run workflow as process</h3>
+              <label>Workflow<select name="workflow" id="workflow-process-select"></select></label>
+              <label>Input<input name="input" placeholder="workflow input"></label>
+              <button class="button secondary" type="submit">Queue workflow run</button>
+            </form>
+          </article>
+        </div>
+      </section>
+
+      <section id="view-composer" class="view" aria-labelledby="composer-heading">
+        <div class="grid two-col uneven">
+          <article class="panel">
+            <div class="panel-head"><h2 id="composer-heading">Typed components</h2><span class="pill" id="component-count">0</span></div>
+            <div id="component-list" class="component-grid"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><h2>Chain builder</h2><span class="pill write">write</span></div>
+            <form id="workflow-form" class="form">
+              <label>Workflow name<input name="name" required maxlength="100" placeholder="clean-and-shout"></label>
+              <label>Sample input<input name="sampleInput" placeholder="  evidence  "></label>
+              <div class="builder-row">
+                <select id="component-picker" aria-label="Component picker"></select>
+                <button id="add-step" class="button secondary" type="button">Add step</button>
+              </div>
+              <div id="chain-steps" class="chain-steps empty">No steps yet.</div>
+              <button class="button primary" type="submit">Validate, rehearse, and persist</button>
+            </form>
+            <div class="divider"></div>
+            <form id="workflow-run-form" class="form">
+              <h3>Run persistent workflow</h3>
+              <label>Workflow<select name="workflow" id="workflow-run-select"></select></label>
+              <label>Input<input name="input" placeholder="input value"></label>
+              <button class="button secondary" type="submit">Run workflow</button>
+            </form>
+          </article>
+        </div>
+        <article class="panel">
+          <div class="panel-head"><h2>Persistent workflows</h2><span class="pill" id="workflow-count">0</span></div>
+          <div id="workflow-list" class="stack"></div>
+        </article>
+      </section>
+
+      <section id="view-transmuter" class="view" aria-labelledby="transmuter-heading">
+        <div class="grid two-col uneven">
+          <article class="panel">
+            <div class="panel-head"><h2 id="transmuter-heading">Source → IR → forms</h2><span class="pill">bounded DSL</span></div>
+            <form id="transmute-form" class="form">
+              <label>Arithmetic DSL source<textarea name="source" rows="11" maxlength="65536" required>let x = 2
+fn add(a,b) = a + b
+add(x, 3)</textarea></label>
+              <fieldset class="targets">
+                <legend>Targets</legend>
+                <label><input type="checkbox" name="target" value="eval" checked> eval</label>
+                <label><input type="checkbox" name="target" value="js" checked> JavaScript</label>
+                <label><input type="checkbox" name="target" value="python" checked> Python</label>
+                <label><input type="checkbox" name="target" value="c" checked> C</label>
+                <label><input type="checkbox" name="target" value="wat" checked> WAT</label>
+                <label><input type="checkbox" name="target" value="modelfile"> Modelfile</label>
+                <label><input type="checkbox" name="target" value="natural"> natural</label>
+              </fieldset>
+              <button class="button primary" type="submit">Transmute and verify</button>
+            </form>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><h2>Verification evidence</h2><span class="pill" id="verification-pill">idle</span></div>
+            <div id="verification-summary" class="verification-summary muted">Run a transmutation to inspect evidence.</div>
+            <div id="ir-summary" class="kv-list compact"></div>
+          </article>
+        </div>
+        <article class="panel">
+          <div class="panel-head"><h2>Emitted forms</h2><span class="pill">honest labels</span></div>
+          <div id="forms" class="forms empty">No forms yet.</div>
+        </article>
+      </section>
+
+      <section id="view-registry" class="view" aria-labelledby="registry-heading">
+        <div class="grid two-col uneven">
+          <article class="panel">
+            <div class="panel-head"><h2 id="registry-heading">Signed registry</h2><span class="pill" id="artifact-count">0</span></div>
+            <div id="artifact-list" class="stack"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><h2>Register artifact</h2><span class="pill write">write</span></div>
+            <form id="artifact-form" class="form">
+              <label>Kind<input name="kind" required maxlength="100" placeholder="skill"></label>
+              <label>Name<input name="name" required maxlength="100" placeholder="evidence-checker"></label>
+              <label>Version<input name="version" required maxlength="100" value="1.0.0"></label>
+              <label>Manifest JSON<textarea name="manifest" rows="9" required placeholder='{"schema":"example/1"}'></textarea></label>
+              <button class="button primary" type="submit">Sign and register</button>
+            </form>
+          </article>
+        </div>
+      </section>
+
+      <section id="view-memory" class="view" aria-labelledby="memory-heading">
+        <div class="grid two-col uneven">
+          <article class="panel">
+            <div class="panel-head"><h2 id="memory-heading">Agent memory</h2><span class="pill" id="memory-count">0</span></div>
+            <div class="filter-row">
+              <input id="memory-query" placeholder="Search memory">
+              <button id="memory-search" class="button secondary">Search</button>
+            </div>
+            <div id="memory-list" class="stack"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><h2>Write memory</h2><span class="pill write">write</span></div>
+            <form id="memory-form" class="form">
+              <label>Agent<input name="agent" maxlength="100" placeholder="baremetal-guide"></label>
+              <label>Kind<input name="kind" maxlength="80" placeholder="note"></label>
+              <label>Content<textarea name="content" rows="7" maxlength="32768" required placeholder="Observed fact, decision, or support evidence. Secrets are refused."></textarea></label>
+              <label>Metadata JSON<input name="metadata" placeholder='{"lane":"support"}'></label>
+              <button class="button primary" type="submit">Write signed memory</button>
+            </form>
+          </article>
+        </div>
+      </section>
+
+      <section id="view-audit" class="view" aria-labelledby="audit-heading">
+        <div class="grid cards-3" id="audit-cards"></div>
+        <article class="panel">
+          <div class="panel-head"><h2 id="audit-heading">Signed ledger</h2><span class="pill" id="ledger-pill">unverified</span></div>
+          <div class="filter-row">
+            <input id="ledger-kind" placeholder="Filter kind, e.g. process.submit">
+            <button id="ledger-filter" class="button secondary">Filter</button>
+          </div>
+          <div id="ledger-list" class="ledger-list"></div>
+        </article>
+      </section>
+    </main>
+  </div>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
