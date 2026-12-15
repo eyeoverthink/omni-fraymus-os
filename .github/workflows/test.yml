@@ -1,0 +1,28 @@
+name: test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # FFmpeg makes the video tests run for real instead of skipping; Docker is
+      # present on the Linux runner, so the sandbox tests run for real there too.
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Pull the sandbox test images (Linux)
+        if: runner.os == 'Linux'
+        run: docker pull alpine:3.22 && docker pull node:22-bookworm
+      - run: npm test
+      - run: npm run smoke

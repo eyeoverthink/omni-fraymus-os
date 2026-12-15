@@ -6,9 +6,10 @@ import crypto from "node:crypto";
 import { sha256 } from "./util.mjs";
 
 export function resolveHome() {
+  if (process.env.OMNI_HOME) return path.resolve(process.env.OMNI_HOME);
   if (process.env.AGENTIC_OS_HOME) return path.resolve(process.env.AGENTIC_OS_HOME);
   if (process.env.NODE_TEST_CONTEXT) {
-    throw Error("Tests must set AGENTIC_OS_HOME before importing the store");
+    throw Error("Tests must set OMNI_HOME (or AGENTIC_OS_HOME) before importing the store");
   }
   return path.resolve(process.cwd(), ".runtime");
 }

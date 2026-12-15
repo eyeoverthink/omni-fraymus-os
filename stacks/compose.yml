@@ -1,0 +1,50 @@
+# Omni Fraymus OS: the services the code uses. Omni itself runs on the host
+# (`npm start`), so it can start sandbox containers without holding the Docker
+# socket inside a container.
+#
+# Every port is bound to 127.0.0.1. Nothing here is reachable from the network.
+#
+#   docker compose --profile library up -d     offline library (Kiwix)
+#   docker compose --profile ai up -d          local models (Ollama)
+#   docker compose --profile web up -d         web search (SearXNG; run searxng/setup.sh once first)
+#
+# Then point the settings at them (see docs/INTERFACES.md, "Configuration").
+
+name: omni-fraymus
+
+services:
+  kiwix:
+    profiles: [library]
+    image: ghcr.io/kiwix/kiwix-serve:3.8.1
+    command: ["*.zim"]
+    volumes:
+      - ${OMNI_ZIM_DIR:-./data/zim}:/data:ro
+    ports:
+      - "127.0.0.1:${OMNI_KIWIX_PORT:-8090}:8080"
+    restart: unless-stopped
+
+  ollama:
+    profiles: [ai]
+    image: ollama/ollama:0.33.3
+    volumes:
+      - ${OMNI_OLLAMA_DIR:-./data/ollama}:/root/.ollama
+    ports:
+      - "127.0.0.1:${OMNI_OLLAMA_PORT:-11434}:11434"
+    restart: unless-stopped
+    # For an NVIDIA GPU, uncomment (needs nvidia-container-toolkit):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+
+  searxng:
+    profiles: [web]
+    # pinned by digest, as in Fraymus Ultimate
+    image: searxng/searxng:2026.12.6-410179429@sha256:649ac027b32c7175cd21f7dfb52d2aac208a4366d8fdb5df9861320b8c377581
+    user: "977:977"
+    volumes:
+      # settings.yml holds this install's secret key; written by searxng/setup.sh, never committed
+      - ${OMNI_SEARXNG_DIR:-./data/searxng}:/etc/searxng:ro
+    ports:
+      - "127.0.0.1:${OMNI_SEARXNG_PORT:-8888}:8080"
+    restart: unless-stopped

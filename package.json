@@ -1,0 +1,16 @@
+{
+  "name": "omni-fraymus-os",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Offline-first knowledge, education and agent server: one signed record of everything, one gate for every tool call, autonomy earned from verdicts.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node server/main.mjs",
+    "test": "node --test --test-concurrency=4 \"tests/**/*.test.mjs\"",
+    "smoke": "node tests/core/smoke.mjs",
+    "mcp": "node server/mcp-gateway.mjs"
+  },
+  "optionalDependencies": {}
+}
