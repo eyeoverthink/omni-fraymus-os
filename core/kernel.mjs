@@ -86,7 +86,20 @@ export async function callTool(name, input = {}, context = {}) {
   }
   // one gate for every caller: chat, jobs, routines, engines and outside agents
   // (control/policy.mjs via core/gate.mjs). The owner and the kernel pass.
-  const decision = gate(tool, validated, actor, { approvalId: context.approvalId });
+  let decision;
+  try {
+    decision = gate(tool, validated, actor, { approvalId: context.approvalId });
+  } catch (error) {
+    // the gate's own refusals carry a code and are already recorded; an
+    // approval that is invalid, spent, expired or for other arguments is
+    // recorded here, so no refusal leaves the ledger silent
+    if (!error.code) {
+      error.code = "tool/approval-invalid";
+      error.tool = name;
+      appendLedger("tool.denied", actor, { tool: name, reason: String(error.message).slice(0, 500), approvalId: context.approvalId ?? null });
+    }
+    throw error;
+  }
   appendLedger("tool.call", actor, { tool: name, input: validated, decision: decision.reason, ...(context.approvalId ? { approvalId: context.approvalId } : {}) });
   try {
     const result = await tool.execute(validated, {

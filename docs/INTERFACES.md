@@ -59,11 +59,12 @@ const runtime = createRuntime({ engineFor, skillsDir, workspace });
 - `runtime.onApprovalDecided(approvalId)`: the server calls this after the owner decides; a job
   waiting on that approval continues (approved: the same call runs with the approval id; denied:
   the model is told the owner said no).
-- `runtime.recover()`: at start; a job left running goes to `review` unless its pending step is
-  idempotent; a job waiting on an approval keeps waiting.
+- `runtime.recover()`: at start; a job left running goes to `review` and is never replayed; a job
+  waiting on an approval keeps waiting; queued jobs run.
 - `runtime.events`: an EventEmitter emitting `"event"` with
   `{ type: "message" | "text" | "job" | "approval" | "tool", threadId, jobId, ... }`.
-- Storage: tables in the core database (`threads`, `messages`, `jobs`); every message and every
+- Storage: tables in the core database (`threads`, `thread_messages`, `jobs`; `messages` is the
+  core bus's signed agent-to-agent mail); every message and every
   job transition is also a ledger record.
 - Tools offered to a model: the core's `listTools()`, filtered by the agent's `defaultTools`.
   Calls go through `callTool(name, args, { actor: agentId, approvalId })` only.

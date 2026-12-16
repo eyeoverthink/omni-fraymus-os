@@ -46,7 +46,8 @@ test("an approval runs exactly the approved call, once", async () => {
   // the tampered attempt did not spend it, so the exact call still runs; then it is spent
   const ok = await callTool("note_write", { path: "b", text: "approved" }, { actor: "asker", approvalId: id });
   assert.equal(ok.result.wrote, "b");
-  await assert.rejects(callTool("note_write", { path: "b", text: "approved" }, { actor: "asker", approvalId: id }), /spent|single use/);
+  await assert.rejects(callTool("note_write", { path: "b", text: "approved" }, { actor: "asker", approvalId: id }), (e) => /spent|single use/.test(e.message) && e.code === "tool/approval-invalid");
+  assert.equal(list({ kind: "tool.denied", limit: 1 })[0].payload.approvalId, id, "a spent approval presented again is recorded");
   const call = list({ kind: "tool.call", limit: 1 })[0];
   assert.equal(call.payload.approvalId, id, "the ledger records which approval covered the call");
 });
