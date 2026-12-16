@@ -128,3 +128,13 @@ test("as an agent: writes wait for the owner, _meta.actor is ignored, approvals 
   const replay = await gw.call("tools/call", { name: "memory_write", arguments: args, _meta: { approvalId } });
   assert.equal(replay.result.isError, true, "single use");
 });
+
+test("review 2: the gateway offers an agent the Omni tools it holds", async (t) => {
+  const { registerAgent } = await import("../../core/agents.mjs");
+  registerAgent({ id: "gw-omni", role: "t", mode: "ask", defaultTools: ["run_shell", "library_search", "routine_list"] });
+  const gw = spawnGateway(["--actor", "gw-omni"]);
+  t.after(() => gw.child.kill());
+  await gw.call("initialize", { protocolVersion: "2025-03-26" });
+  const names = (await gw.call("tools/list")).result.tools.map((tool) => tool.name);
+  for (const name of ["run_shell", "library_search", "routine_list"]) assert.ok(names.includes(name), `${name} is not listed`);
+});

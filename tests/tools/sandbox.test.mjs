@@ -323,12 +323,15 @@ test('docker: the container has no network, a read-only root, uid 65534 and no c
 })
 
 test('docker: the timeout kills the container and it is removed', { skip: shSkip }, async () => {
+  // only this test's container matters: other sandbox runs on the machine may be going on
+  const list = () => new Set(execFileSync('docker', ['ps', '-a', '--filter', 'label=omni.sandbox', '--format', '{{.Names}}'], { encoding: 'utf8', windowsHide: true }).split(/\s+/).filter(Boolean))
+  const before = list()
   const t0 = Date.now()
   const r = await runShell('sleep 60', { image: shImage, timeoutMs: 3000 })
   assert.equal(r.timedOut, true)
   assert.ok(Date.now() - t0 < 30_000)
-  const left = execFileSync('docker', ['ps', '-a', '--filter', 'label=omni.sandbox', '--format', '{{.Names}}'], { encoding: 'utf8', windowsHide: true })
-  assert.doesNotMatch(left, /omni-sbx-/, 'no sandbox container left behind')
+  const leftover = [...list()].filter((n) => !before.has(n))
+  assert.deepEqual(leftover, [], 'no sandbox container left behind')
 })
 
 test('docker: output is capped and the file-size limit holds', { skip: shSkip }, async () => {

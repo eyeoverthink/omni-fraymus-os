@@ -202,3 +202,18 @@ test("every message and every job transition is on the ledger", async () => {
   assert.ok(events.some((e) => e.type === "tool" && e.phase === "call" && e.name === "lookup"));
   assert.deepEqual(events.filter((e) => e.type === "job" && e.jobId === jobId).map((e) => e.status), ["queued", "running", "completed"]);
 });
+
+test("review 2: a tool call written in the final no-tools round is not run", async () => {
+  agent("stubborn");
+  const before = lookups.length;
+  // always asks for a tool, even when none is offered
+  engines.stubborn = scriptedEngine(Array.from({ length: 20 }, () => () => ({ toolCalls: [{ name: "lookup", args: { q: `x${Math.random()}` } }] })));
+  const { jobId } = runtime.postMessage({ agent: "stubborn", text: "keep going" });
+  await runtime.idle();
+  assert.equal(lookups.length - before, 6, "six rounds ran tools; the final round's call did not run");
+  assert.equal(runtime.getJob(jobId).rounds, 6);
+});
+
+test("review 2: the kernel and the owner never take messages as agents", () => {
+  for (const id of ["kernel", "operator"]) assert.throws(() => runtime.postMessage({ agent: id, text: "run something" }), /does not take messages/);
+});

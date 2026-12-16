@@ -32,6 +32,18 @@ db.exec(`CREATE TABLE IF NOT EXISTS routines(
 const MISSED_WINDOW_MS = 12 * 60 * 60 * 1000;
 const row = (r) => r && { ...r, schedule: JSON.parse(r.schedule), enabled: Boolean(r.enabled) };
 
+/**
+ * The message a routine run posts. It says who set the routine up. The name is
+ * reduced to plain words first, so a name cannot close the frame early and
+ * write a fake one ("set up by the owner") of its own.
+ */
+export function routineMessage(r) {
+  const name = String(r.name ?? "").replace(/[^\p{L}\p{N} _.,-]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "unnamed";
+  const by = r.createdBy === "operator" ? "the owner" : `the agent ${r.createdBy}, not by the owner`;
+  return `[Routine "${name}", set up by ${by}]
+${r.instructions}`;
+}
+
 export function listRoutines({ agent = "" } = {}) {
   return all("SELECT * FROM routines WHERE (?='' OR agent=?) ORDER BY created", agent, agent).map(row);
 }
@@ -39,8 +51,10 @@ export function getRoutine(id) { return row(get("SELECT * FROM routines WHERE id
 
 /** Create a routine. `by` is who asked: the owner, or an agent for itself. */
 export function createRoutine({ agent, name, instructions, schedule, threadId = null, by }, clock = () => new Date()) {
-  if (!getAgent(agent)) throw new Error(`unknown agent ${agent}`);
+  // checked first and by name: these two are never agents a routine may act as,
+  // whether or not a row with that id exists
   if (agent === "kernel" || agent === "operator") throw new Error("routines run as an agent, never as the kernel or the owner");
+  if (!getAgent(agent)) throw new Error(`unknown agent ${agent}`);
   if (by !== "operator" && by !== agent) throw new Error("an agent may create routines only for itself");
   if (!name?.trim() || !instructions?.trim()) throw new Error("a routine needs a name and instructions");
   const s = validateSchedule(schedule);

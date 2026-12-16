@@ -54,6 +54,9 @@ export function grantKey(call) {
   if (call.tool === "run_shell") {
     const command = String(call.args?.command ?? "");
     if (/[\r\n;&|<>$`(){}\\]/.test(command)) return null;
+    // glob, tilde and comment characters mean different things quoted and
+    // unquoted, and the key is made after quotes are removed: no key at all
+    if (/[*?[\]~#]/.test(command)) return null;
     const { tokens, complex } = tokenize(command);
     if (complex || !tokens.length || tokens.some((t) => t.type !== "word")) return null;
     const words = tokens.map((t) => t.value);

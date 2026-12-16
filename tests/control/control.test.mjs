@@ -169,3 +169,40 @@ test("review: a tool that only reads its path is not judged as writing it", () =
   assert.match(read.reason, /ask mode|reads/);
   assert.doesNotMatch(read.reason, /writes/);
 });
+
+// ---- second review ----------------------------------------------------------
+
+test("review 2: the default workspace inside the home folder is usable; the rest of the home is not", () => {
+  const home = path.resolve("/srv/omni-home");
+  const ws = path.join(home, "workspace");
+  assert.equal(classifyPath("notes.md", ws, { home }).decision, "allow", "a file in the default workspace");
+  assert.equal(classifyPath(path.join(home, "agentic-os.sqlite"), ws, { home }).decision, "refuse");
+  assert.equal(classifyPath("../owner.key.bak", ws, { home }).decision, "refuse", "climbing out of the workspace into the home");
+  assert.equal(classifyPath("identity.json", ws, { home }).decision, "refuse", "secret names are refused even inside the workspace");
+  // a workspace that contains the home cannot be used to reach it
+  assert.equal(classifyPath(path.join(home, "x.txt"), path.dirname(home), { home }).decision, "refuse");
+});
+
+test("review 2: network paths, device paths and short names are refused", () => {
+  for (const p of [String.raw`\\127.0.0.1\F$\x\home\x.txt`, "//server/share/x.txt", String.raw`\\.\PhysicalDrive0`, String.raw`\\?\C:\x.txt`, "//./pipe/x", "F:/HOME~1/x.txt", String.raw`C:\PROGRA~1\x.txt`])
+    assert.equal(classifyPath(p, WS, {}).decision, "refuse", p);
+});
+
+test("review 2: abbreviated long options and missed flags that write ask", () => {
+  for (const cmd of ["sort --out=x f", "sort --o=x f", "sort --compress-p=prog f", "sort -T /tmp f", "file --comp -m x", "tree --output=x", "tree -R -H .", "ffprobe -report x.mp4", "date --se=now", "rg -z pat", "rg --pre-g x pat"])
+    assert.equal(classifyShell(cmd).decision, "ask", cmd);
+  for (const cmd of ["sort --reverse f", "sort --numeric-sort f", "tree -L 2", "ffprobe x.mp4", "rg -i pat"])
+    assert.equal(classifyShell(cmd).decision, "allow", cmd);
+});
+
+test("review 2: more never-allowed forms are refused", () => {
+  for (const cmd of ["rm -rf /home/*/", "rm -rf /etc/*/", "rm -rf /usr/*", "rm -rf ~root", "cp /dev/zero /dev/sda", "tee /dev/sda", "cat /dev/nvme0n1", "parallel rm -rf ::: /", "pkill -9 -f .", "killall ."])
+    assert.equal(classifyShell(cmd).decision, "refuse", cmd);
+  assert.equal(classifyShell("rm -rf /home/me/proj/*").decision, "ask", "a glob below a user's own folder asks");
+});
+
+test("review 2: commands whose meaning depends on quoting get no grant key", () => {
+  const key = (command) => grantKey({ tool: "run_shell", args: { command } });
+  for (const c of ["cat '*'", "cat *", "ls '~'", "ls ~", "cat x '#y'", "cat x #y", "ls [ab]", "ls a?c"]) assert.equal(key(c), null, c);
+  assert.equal(key("pytest -q"), "shell:pytest -q");
+});

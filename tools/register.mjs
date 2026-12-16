@@ -14,6 +14,7 @@ import { kvGet, home } from "../core/store.mjs";
 import { TOOLS, mcpToolContract } from "./index.mjs";
 import { assertNoSecrets } from "../core/util.mjs";
 import { classifyPath } from "../control/paths.mjs";
+import { policyContext } from "../core/gate.mjs";
 import { createMcpClient, parseMcpConfig } from "./mcp_client.mjs";
 import { createKiwixClient, createPlaceLookup } from "../library/index.mjs";
 import { createEmbedder, openStore, createRetriever, createIngestor, takeFingerprint } from "../knowledge/index.mjs";
@@ -39,6 +40,35 @@ export function fromJSONSchema(js) {
     }
     default: return t.any();
   }
+}
+
+// The system's own secrets, read from the home folder each time (they are few
+// and small): the owner key, the node's private key, the agents' private keys.
+// A document that contains any of them, in any of the forms they are stored
+// in, is refused, whatever else the generic secret check thinks of it.
+function containsSystemSecret(content) {
+  const haystack = String(content ?? "");
+  const compact = haystack.replace(/\s+/g, "");
+  const secrets = [];
+  try { secrets.push(["the owner key", fs.readFileSync(path.join(home, "owner.key"), "utf8").trim()]); } catch {}
+  try {
+    const id = JSON.parse(fs.readFileSync(path.join(home, "identity.json"), "utf8"));
+    secrets.push(["the node's private key", String(id.privateKeyPem ?? "").replace(/-----[^-]+-----/g, "").replace(/\s+/g, "")]);
+  } catch {}
+  try {
+    for (const name of fs.readdirSync(path.join(home, "keys"))) {
+      const k = JSON.parse(fs.readFileSync(path.join(home, "keys", name), "utf8"));
+      for (const v of Object.entries(k).filter(([key]) => /private|secret/i.test(key)).map(([, v]) => v))
+        secrets.push(["an agent's private key", String(v).replace(/-----[^-]+-----/g, "").replace(/\s+/g, "")]);
+    }
+  } catch {}
+  for (const [what, value] of secrets) {
+    if (!value || value.length < 16) continue;
+    // the whole value, or any long piece of it (a key split across lines or quoted in part)
+    if (compact.includes(value) || compact.toLowerCase().includes(value.toLowerCase())) return what;
+    for (let i = 0; i + 32 <= value.length; i += 16) if (compact.includes(value.slice(i, i + 32))) return what;
+  }
+  return null;
 }
 
 const unavailable = (what, setting) => ({ ok: false, status: "unavailable", message: `${what} is not configured (settings: ${setting})` });
@@ -210,23 +240,32 @@ export function registerOmniTools() {
     // either text with a title, or a file path (.txt, .md, .html); a path is
     // judged by the gate's path rules like any other file argument
     inputSchema: t.object({ title: t.optional(t.string({ min: 1, max: 300 })), text: t.optional(t.string({ min: 1, max: 2_000_000 })), path: t.optional(t.string({ min: 1, max: 1000 })), format: t.optional(t.enum(["text", "markdown", "html"])), source: t.optional(t.string({ max: 1000 })) }),
-    execute: async ({ title, text, path: file, format, source }) => {
+    execute: async ({ title, text, path: file, format, source }, ctx = {}) => {
       if (Boolean(text) === Boolean(file)) return { ok: false, status: "invalid", message: "give either text (with a title) or a path, not both" };
       // the knowledge base is shared by every agent: nothing secret goes in
       let resolvedFile = null;
+      let content = text;
       if (file) {
         // the gate judged the path as written; judge the real path again here,
-        // after links and junctions are resolved, against the same rules
-        const workspace = settings().workspace ?? process.env.OMNI_WORKSPACE ?? path.join(home, "workspace");
+        // after links and junctions are resolved, with the same workspace the
+        // gate used for this caller
+        const { workspace } = policyContext(ctx.actor ?? "operator");
         let real;
         try { real = fs.realpathSync.native(path.resolve(workspace, file)); } catch { return { ok: false, status: "invalid", message: `no such file: ${file}` }; }
         const verdict = classifyPath(real, workspace, { home });
         if (verdict.decision === "refuse") return { ok: false, status: "refused", message: verdict.reason };
         if (!/\.(txt|md|markdown|html?|text)$/i.test(real)) return { ok: false, status: "invalid", message: "only .txt, .md and .html files can be added" };
+        // a hard link is the same file under a second name, and resolves to
+        // itself, so the real-path check cannot see where it really points
+        const stat = fs.statSync(real);
+        if (stat.nlink > 1) return { ok: false, status: "refused", message: `${file} has more than one name on disk (a hard link); copy it to make a plain file` };
         resolvedFile = real;
+        content = fs.readFileSync(real, "utf8");
       }
-      try { assertNoSecrets(text ?? fs.readFileSync(resolvedFile, "utf8"), "a knowledge document"); }
+      try { assertNoSecrets(content, "a knowledge document"); }
       catch (error) { return { ok: false, status: "refused", message: `${error.message}; the knowledge base is shared by every agent, so secrets are never added` }; }
+      const own = containsSystemSecret(content);
+      if (own) return { ok: false, status: "refused", message: `the document contains ${own}; the knowledge base is shared by every agent` };
       if (text && !title) return { ok: false, status: "invalid", message: "text needs a title" };
       const k = await boundKnowledge();
       if (!k) return unavailable("the knowledge base", "knowledge.embedder");

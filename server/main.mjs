@@ -139,8 +139,7 @@ async function start() {
     post: (r) => runtime.postMessage({
       threadId: r.threadId ?? undefined,
       agent: r.agent,
-      text: `[Routine "${r.name}", set up by ${r.createdBy === "operator" ? "the owner" : `the agent ${r.createdBy}, not by the owner`}]
-${r.instructions}`,
+      text: routines.routineMessage(r),
       actor: r.createdBy,
       kind: "task",
     }),

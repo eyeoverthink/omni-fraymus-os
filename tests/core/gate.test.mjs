@@ -159,3 +159,13 @@ test("agents read only their own memory and their own approvals", async () => {
   const approvals = (await callTool("approval_list", {}, { actor: "alice" })).result;
   assert.ok(approvals.every((a) => a.actor === "alice"));
 });
+
+test("review 2: the gate takes the workspace from the owner's settings when the agent has none", async () => {
+  const { policyContext } = await import("../../core/gate.mjs");
+  const { kvSet } = await import("../../core/store.mjs");
+  registerAgent({ id: "plain", role: "t", mode: "ask", defaultTools: ["note_read"] });
+  const ws = path.join(os.tmpdir(), "omni-settings-ws");
+  kvSet("omni.settings", { workspace: ws });
+  assert.equal(policyContext("plain").workspace, ws);
+  kvSet("omni.settings", {});
+});

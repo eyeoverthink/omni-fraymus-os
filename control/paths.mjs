@@ -35,8 +35,10 @@ export function canonicalPath(p) {
   // a drive letter is the only colon a plain path may hold
   const drive = /^[a-zA-Z]:/.test(s) ? s.slice(0, 2) : "";
   if (s.slice(drive.length).includes(":")) return null;
-  // \\?\ and \\.\ device paths are not plain paths either
-  if (/^\/\/[?.]\//.test(s)) return null;
+  // network (UNC) paths, and \\?\ and \\.\ device paths, are not plain paths
+  if (s.startsWith("//")) return null;
+  // 8.3 short names (PROGRA~1) are a second spelling of a name: not accepted
+  if (/(^|\/)[^/]{1,8}~\d+(\.[^/]{0,3})?(\/|$)/.test(s)) return null;
   s = s.split("/").map((seg) => (seg === "." || seg === ".." ? seg : seg.replace(/[. ]+$/, ""))).join("/");
   return s.toLowerCase();
 }
@@ -67,11 +69,14 @@ export function classifyPath(p, workspace, { write = false, remove = false, home
   const resolvedRaw = path.resolve(workspace || process.cwd(), String(p));
   const written = canonicalPath(p);
   const resolved = canonicalPath(resolvedRaw);
-  if (written === null || resolved === null) return { decision: "refuse", reason: `${p} is not a plain file path (a stream name, device path or null byte)` };
+  if (written === null || resolved === null) return { decision: "refuse", reason: `${p} is not a plain file path (a network or device path, a stream name, a short 8.3 name or a null byte)` };
   if (SECRET_PATTERNS.some((re) => re.test(written) || re.test(resolved)))
     return { decision: "refuse", reason: `${p} is a credential or system-secret location` };
+  // a workspace that contains the home folder would open the keys and the record to agents
+  const workspaceUsable = Boolean(workspace) && !(home && inside(workspace, home));
+  // the workspace before the home: the default workspace is a folder inside the home
+  if (workspaceUsable && inside(workspace, resolvedRaw)) return { decision: "allow", reason: "inside the workspace" };
   if (home && inside(home, resolvedRaw)) return { decision: "refuse", reason: `${p} is inside the system's own home folder (its keys, database and record)` };
-  if (workspace && inside(workspace, resolvedRaw)) return { decision: "allow", reason: "inside the workspace" };
   if (remove) return { decision: "ask", floor: "delete", reason: `deletes ${p}, outside the workspace` };
   if (write) return { decision: "ask", reason: `writes ${p}, outside the workspace` };
   return { decision: "ask", reason: `reads ${p}, outside the workspace` };

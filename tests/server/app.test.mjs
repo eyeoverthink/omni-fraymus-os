@@ -458,3 +458,13 @@ test("without the agent runtime, chat is refused with a clear message", async ()
     await s.shutdown();
   }
 });
+
+test("review 2: token headers and everything nested under a secret key are redacted; counts are not", async () => {
+  const put = await owner.put("/api/settings", {
+    mcpServers: [{ name: "r2", url: "http://127.0.0.1:8892/mcp", headers: { "X-Api-Token": "t1-secret-aaa", "X-Auth-Token": "t2-secret-bbb", "Private-Token": "t3-secret-ccc" } }],
+    engines: { default: { kind: "openai", model: "m", maxTokens: 4096, credentials: { user: "nested-user-ddd", pass: "nested-pass-eee" } } },
+  });
+  assert.equal(put.status, 200);
+  for (const s of ["t1-secret", "t2-secret", "t3-secret", "nested-user", "nested-pass"]) assert.ok(!put.text.includes(s), s);
+  assert.equal(put.body.settings.engines.default.maxTokens, 4096, "a count named like a token is not a secret");
+});

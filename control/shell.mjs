@@ -36,19 +36,30 @@ const WRAPPERS = new Set(["timeout", "nice", "nohup", "time", "stdbuf", "env", "
 // flags (sort -ro FILE, sort -oFILE) are caught too.
 const operands = (args) => args.filter((a) => !a.startsWith("-"));
 const shortFlags = (args) => args.filter((a) => /^-[^-]/.test(a)).join("");
+// GNU tools accept any unambiguous abbreviation of a long option (--out for
+// --output, --comp for --compile), so a long option is matched as a possible
+// prefix of each dangerous one, not by its exact spelling.
+const longOpt = (args, names) => args.some((a) => {
+  if (!a.startsWith("--") || a.length < 4) return false;
+  const given = a.slice(2).split("=")[0].toLowerCase();
+  return names.some((n) => n.startsWith(given));
+});
 const JUDGES = {
-  sort: (args) => args.some((a) => a.startsWith("--output") || a.startsWith("--compress-program") || a.startsWith("--files0-from")) || /o/.test(shortFlags(args).replace(/-/g, ""))
+  sort: (args) => longOpt(args, ["output", "compress-program", "files0-from", "temporary-directory"]) || /[oT]/.test(shortFlags(args).replace(/-/g, ""))
     ? "sort can write a file or run a program" : null,
   uniq: (args) => operands(args).length > 1 ? "uniq writes its second file argument" : null,
   xxd: (args) => operands(args).length > 1 || args.some((a) => a === "-r" || /^-[a-z]*r/.test(a)) ? "xxd writes a file" : null,
   find: (args) => args.find((a) => /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/.test(a))
     ? "find with an action that writes or runs commands" : null,
-  file: (args) => args.some((a) => a === "-C" || a === "--compile" || /^-[a-zA-Z]*C/.test(a)) ? "file -C writes a compiled magic file" : null,
-  rg: (args) => args.some((a) => a.startsWith("--pre")) ? "rg --pre runs a program on each file" : null,
-  yq: (args) => args.some((a) => a === "-i" || a.startsWith("--inplace") || /^-[a-zA-Z]*i/.test(a)) ? "yq -i edits files in place" : null,
-  tree: (args) => args.some((a) => a === "-o" || /^-[a-zA-Z]*o/.test(a)) ? "tree -o writes a file" : null,
-  date: (args) => args.some((a) => a === "-s" || a.startsWith("--set") || /^-[a-zA-Z]*s/.test(a)) ? "date -s sets the clock" : null,
-  jq: (args) => args.some((a) => a.startsWith("--rawfile") || a.startsWith("--slurpfile")) ? null : null,
+  file: (args) => longOpt(args, ["compile"]) || /C/.test(shortFlags(args)) ? "file -C writes a compiled magic file" : null,
+  rg: (args) => longOpt(args, ["pre", "pre-glob", "search-zip"]) || /z/.test(shortFlags(args)) ? "rg runs other programs on files (--pre, -z)" : null,
+  yq: (args) => longOpt(args, ["inplace"]) || /i/.test(shortFlags(args)) ? "yq -i edits files in place" : null,
+  // -o writes the listing; -R with -H writes an HTML file in every folder
+  tree: (args) => longOpt(args, ["output"]) || /[oRH]/.test(shortFlags(args)) ? "tree can write files (-o, -R -H)" : null,
+  date: (args) => longOpt(args, ["set"]) || /s/.test(shortFlags(args)) ? "date -s sets the clock" : null,
+  // -report writes a log file in the working directory; -o writes output
+  ffprobe: (args) => args.some((a) => /^-(report|o|dump_attachment)$/.test(a)) ? "ffprobe can write files (-report, -o)" : null,
+  identify: (args) => args.some((a) => /^-(write|debug|log)/.test(a)) ? "identify can write files" : null,
 };
 
 // ---- tokenizer -------------------------------------------------------------
@@ -174,16 +185,23 @@ function climbsAbove(rel) {
 // absolute one.
 function isDangerousDeleteTarget(arg, cwdIsSystem = false) {
   if (arg === "~" || arg === "~/" || arg === "~/*" || arg.startsWith("$HOME") || (arg.startsWith("~/") && normalisePath(arg.slice(2)) === "")) return "the home directory";
+  // ~user is that user's home directory
+  if (/^~[A-Za-z_][\w.-]*\/?\**$/.test(arg)) return "a user's home directory";
   if (/^[a-zA-Z]:([\\/].*)?$/.test(arg) && (normalisePath(("/" + arg.slice(2)).replace(/\\/g, "/").replace(/\*$/, "")) || "/") === "/") return "a drive root";
   if (!arg.startsWith("/")) {
     if (cwdIsSystem) return "a system directory (after cd)";
     if (climbsAbove(arg)) return "a path above the working directory";
     return null;
   }
-  // a glob in the first component could match any system directory
-  const first = arg.split("/").filter(Boolean)[0] ?? "";
-  if (GLOB.test(first)) return "a glob over the root filesystem";
-  const bare = arg.replace(/\/\*$/, "").replace(/\*$/, "").replace(/\/+$/, "") || "/";
+  // a glob reaches everything under the folder before it: if that folder is the
+  // root or a system directory, the delete reaches all of it (/*/, /home/*/)
+  const parts = arg.split("/").filter(Boolean);
+  const globAt = parts.findIndex((seg) => GLOB.test(seg));
+  if (globAt >= 0) {
+    const parent = normalisePath("/" + parts.slice(0, globAt).join("/")) || "/";
+    if (parent === "/" || SYSTEM_DIRS.includes(parent)) return parent === "/" ? "a glob over the root filesystem" : `everything in the system directory ${parent}`;
+  }
+  const bare = arg.replace(/\/+$/, "").replace(/\/\*$/, "").replace(/\*$/, "").replace(/\/+$/, "") || "/";
   const n = normalisePath(bare) || "/";
   if (n === "/") return "the root filesystem";
   if (SYSTEM_DIRS.includes(n)) return `the system directory ${n}`;
@@ -203,12 +221,16 @@ export function hardline(cmd, state = {}) {
   const name = prog.replace(/\.exe$/i, "").split("/").pop();
   // xargs runs its command with paths read from input: the paths cannot be checked
   let deleter = null;
-  if (name === "xargs") {
+  // xargs and parallel run their command with arguments from input: unknowable here
+  if (name === "xargs" || name === "parallel") {
     let rest = args.slice();
-    while (rest.length && rest[0].startsWith("-")) rest = rest.slice(/^-(I|L|n|P|d|E|s|a)$/.test(rest[0]) ? 2 : 1);
+    while (rest.length && rest[0].startsWith("-")) rest = rest.slice(/^-(I|L|n|P|d|E|s|a|j)$/.test(rest[0]) ? 2 : 1);
     const inner = unwrap(rest);
     if (inner[0]?.split("/").pop() === "rm" && inner.slice(1).some((a) => /^-[a-zA-Z]*[rR]/.test(a) || a === "--recursive")) return "a recursive delete of paths read from input";
   } else if (name === "rm") deleter = args;
+  // a raw disk named anywhere in a command (cp /dev/zero /dev/sda, tee /dev/sda, cat /dev/sda)
+  if (args.some((a) => BLOCK_DEVICE.test(a.replace(/^[a-z]+=/, "")))) return "a raw block device";
+  if ((name === "pkill" || name === "killall") && args.some((a) => /^(\.|\.\*|\*|-1)$/.test(a))) return "killing every process";
   if (deleter && deleter.some((a) => /^-[a-zA-Z]*[rR]/.test(a) || a === "--recursive")) {
     for (const a of deleter) { if (a.startsWith("-")) continue; const what = isDangerousDeleteTarget(a, state.cwdIsSystem); if (what) return `recursive delete of ${what}`; }
   }

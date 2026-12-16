@@ -36,6 +36,13 @@ const { callTool, listTools, actorCan } = await import("../core/kernel.mjs");
 const { getAgent } = await import("../core/agents.mjs");
 
 bootKernel();
+// the same tools the server offers: the library, knowledge, sandbox and routine tools
+{
+  const { registerOmniTools } = await import("../tools/register.mjs");
+  registerOmniTools();
+  const { registerRoutineTools } = await import("../routines/index.mjs");
+  registerRoutineTools();
+}
 if (!getAgent(actor)) refuse(`${actor} is not a registered agent.`);
 
 const serverInfo = { name: "agentic-os", version: "0.1.0" };

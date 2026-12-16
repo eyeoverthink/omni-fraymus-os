@@ -137,8 +137,13 @@ skip when they are not. CI runs the suite on Linux and Windows.
 - **The sign-in cookie is not tied to a port.** On plain HTTP on 127.0.0.1, another local web
   server you visit in the same browser on a different port can receive it. Run untrusted local web
   servers in another browser profile, or put Omni behind HTTPS.
-- **The knowledge base is shared by every agent.** Whatever one agent adds, all can search; so
-  nothing that looks like a credential is ever added, and credential files are refused.
+- **The knowledge base is shared by every agent.** Whatever one agent adds, all can search. Text
+  is refused when it contains this node's own keys (the owner key, the node and agent private keys,
+  whole or any 32-character piece), a PEM private key, an `sk-` style API key, a GitHub token, an
+  AWS access key id, or a credential word followed by a value (`password=`, `api_key:`,
+  `Authorization:`, `bearer` and similar). Credential files, hard-linked files
+  and anything but `.txt`, `.md` and `.html` are refused. A secret in a format it does not
+  recognise can still get in, so do not point it at folders that hold one.
 - **The skill guard is stricter than Hermes'**: 8 Fraymus skills are refused until you list them in
   `allowSkills`; their matches are descriptive text, checked by hand.
 - **Not in this release**: Hermes as an engine, account failover, the checks board, media

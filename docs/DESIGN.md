@@ -85,8 +85,15 @@ Built on the core's approvals (kwant packages 36 to 38, written independently):
   Hermes' dangerous-command patterns are adapted into the shell rules.
 - **Floors** that ignore every mode and grant: spending money, pushing or deploying, deleting
   outside the workspace, writing secrets, publishing anything outside the machine.
-- **Grants**: "always allow" for a non-floor key (tool, program, host), stored as ledger records,
-  revocable.
+- **Grants**: "always allow" for a non-floor key, stored as ledger records, revocable. A key is a
+  tool name, a host, or one exact shell command (its words, every flag and argument). There are no
+  patterns: a command containing quoting-sensitive characters (`* ? [ ] ~ #`), shell operators, or
+  a shell, interpreter, `rm` or privilege wrapper as its program gets no key and cannot be granted.
+  Grants apply in smart mode only.
+- **Paths**: resolved with symlinks followed, then checked. Network (UNC) paths, device paths
+  (`\\.\`, `\\?\`, `//./`), 8.3 short names and NUL bytes are refused outright. The workspace is
+  checked before the home folder, so a workspace inside the home works; the rest of the home
+  (keys, database, logs) is refused to every agent.
 - **Waiting**: a call that asks puts its job in `waiting_approval`; the owner's decision continues
   it (approved: that exact call runs once; denied or expired: the model is told it did not run).
   A sweep continues jobs whose approval expired while nobody was looking.

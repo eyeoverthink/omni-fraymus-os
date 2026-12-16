@@ -116,3 +116,44 @@ test("documents with credentials, and credential files, never enter the shared k
     assert.equal(own.result.status, "refused", "even the owner cannot add the node's key file");
   } finally { await embed.close(); }
 });
+
+test("review 2: the node's own keys and hard links never enter the knowledge base", async () => {
+  const embed = await startFakeEmbedServer({ dims: 64 });
+  try {
+    const { home } = await import("../../core/store.mjs");
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "omni-ws-"));
+    kvSet("omni.settings", { workspace: ws, knowledge: { embedder: { kind: "ollama", baseUrl: embed.url, model: "fake" } } });
+    fs.writeFileSync(path.join(home, "owner.key"), "9492c487".repeat(8));
+    const r = await callTool("knowledge_ingest", { title: "k", text: `the key is ${"9492c487".repeat(8)}` }, op);
+    assert.equal(r.result.status, "refused");
+    assert.match(r.result.message, /owner key/);
+    const partial = await callTool("knowledge_ingest", { title: "k", text: `part ${"9492c487".repeat(5)}` }, op);
+    assert.equal(partial.result.status, "refused", "a long piece of the key is refused too");
+    // a hard link to a file is refused, wherever it points
+    fs.writeFileSync(path.join(ws, "plain.txt"), "an ordinary note about ferries");
+    fs.linkSync(path.join(ws, "plain.txt"), path.join(ws, "hard.txt"));
+    const linked = await callTool("knowledge_ingest", { path: "hard.txt" }, op);
+    assert.equal(linked.result.status, "refused");
+    assert.match(linked.result.message, /hard link/);
+    // a relative path resolves in the workspace from settings (this test's fake
+    // embedder differs from the one the store was built with: reset first)
+    const { knowledgeEmbedderAction } = await import("../../tools/register.mjs");
+    assert.equal((await knowledgeEmbedderAction("reset")).ok, true);
+    fs.writeFileSync(path.join(ws, "notes.md"), "# Notes\n\nThe ferry leaves at nine.");
+    const fine = await callTool("knowledge_ingest", { path: "notes.md" }, op);
+    assert.equal(fine.result.ok, true, JSON.stringify(fine.result));
+    fs.rmSync(ws, { recursive: true, force: true });
+  } finally { await embed.close(); }
+});
+
+test("review 2: only .txt, .md and .html files are added, whatever format is claimed", async () => {
+  const embed = await startFakeEmbedServer({ dims: 64 });
+  try {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "omni-ws-"));
+    kvSet("omni.settings", { workspace: ws, knowledge: { embedder: { kind: "ollama", baseUrl: embed.url, model: "fake" } } });
+    fs.writeFileSync(path.join(ws, "data.sqlite"), "not text");
+    const r = await callTool("knowledge_ingest", { path: "data.sqlite", format: "text" }, op);
+    assert.equal(r.result.status, "invalid");
+    fs.rmSync(ws, { recursive: true, force: true });
+  } finally { await embed.close(); }
+});

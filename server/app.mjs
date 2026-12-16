@@ -56,8 +56,12 @@ const MIME = new Map([
 // Field names whose values are never returned by the settings route, at any
 // depth (an MCP server's headers included). Everything under such a field is
 // redacted too.
-// "token" only as a credential's name (token, accessToken, auth_token), not a count (maxTokens)
-const SECRET_FIELD = /authorization|cookie|secret|password|passwd|api[-_]?key|^key$|bearer|^(access|refresh|auth|id|session|api|bot|bearer)?[-_]?tokens?$/i;
+// Any name that mentions a credential, wherever in the name (X-Api-Token,
+// Private-Token, X-Auth-Token), except names that are clearly a count or a
+// limit (maxTokens, tokenLimit), which would otherwise be hidden for no reason.
+const SECRET_WORD = /authorization|cookie|secret|password|passwd|passphrase|api[-_]?key|^key$|[-_]key$|bearer|private|credential|token/i;
+const NOT_SECRET = /^(max|min)|count|limit|budget|usage|length|size/i;
+const SECRET_FIELD = { test: (key) => SECRET_WORD.test(key) && !NOT_SECRET.test(key) };
 const ID = /^[A-Za-z0-9_.:-]{1,200}$/;
 const LIBRARY_TOOLS = ["library_search", "library_page", "place_lookup", "query_knowledge", "knowledge_ingest"];
 

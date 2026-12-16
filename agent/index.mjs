@@ -134,6 +134,9 @@ export function createRuntime({ engineFor, skillsDir, workspace, allowSkills = [
   }
 
   function postMessage({ threadId, agent, text, actor = "operator", kind = "reply" } = {}) {
+    // by name, before the registry: the kernel and the owner pass the gate unasked,
+    // so a job running as either would run every tool call unasked
+    if (agent === "kernel" || agent === "operator") throw Error(`${agent} does not take messages; only agents do`);
     if (!getAgent(agent)) throw Error(`agent ${agent} is not registered`);
     const ids = store.postMessage({ threadId, agent, text, actor, kind });
     const job = store.getJob(ids.jobId);
