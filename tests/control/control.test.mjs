@@ -161,7 +161,8 @@ test("review: secret paths are refused however they are spelled, and the home fo
   assert.equal(classifyPath(path.join(home, "agentic-os.sqlite"), WS, { home }).decision, "refuse", "the home folder");
   assert.equal(classifyPath(path.join(home, "WORKSPACE-NOT/../x.txt"), WS, { home }).decision, "refuse");
   assert.equal(classifyPath("notes/A.MD", WS, { home }).decision, "allow");
-  assert.equal(classifyPath(path.join(WS.toUpperCase(), "a.md"), WS, { home }).decision, process.platform === "win32" ? "allow" : "ask", "case differences on a case-insensitive disk");
+  // case is ignored only where the disk ignores it: on Linux /WORK is another folder
+  assert.equal(classifyPath(path.join(WS.toUpperCase(), "a.md"), WS, { home }).decision, ["win32", "darwin"].includes(process.platform) ? "allow" : "ask", "case differences follow the disk");
 });
 
 test("review: a tool that only reads its path is not judged as writing it", () => {
@@ -205,4 +206,12 @@ test("review 2: commands whose meaning depends on quoting get no grant key", () 
   const key = (command) => grantKey({ tool: "run_shell", args: { command } });
   for (const c of ["cat '*'", "cat *", "ls '~'", "ls ~", "cat x '#y'", "cat x #y", "ls [ab]", "ls a?c"]) assert.equal(key(c), null, c);
   assert.equal(key("pytest -q"), "shell:pytest -q");
+});
+
+test("CI: a workspace whose own folder has a short name works; a short name the caller writes is refused", () => {
+  const ws = path.resolve("/Users/RUNNER~1/AppData/Local/Temp/ws");
+  assert.equal(classifyPath("a.md", ws, {}).decision, "allow");
+  assert.equal(classifyPath(path.join(ws, "notes", "b.md"), ws, {}).decision, "allow");
+  assert.equal(classifyPath("PROGRA~1/x.txt", ws, {}).decision, "refuse");
+  assert.equal(classifyPath("OWNER.KEY", ws, {}).decision, "refuse", "secret names ignore case everywhere");
 });

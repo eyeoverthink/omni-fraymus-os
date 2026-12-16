@@ -24,12 +24,22 @@ const SECRET_PATTERNS = [
   /(^|\/)(credentials|secrets?)(\.[a-z]+)?$/, /\/\.runtime(\/|$)/,
 ];
 
+// Windows and macOS disks ignore case by default; Linux disks do not, so there
+// /WORK and /work are different folders and must not compare equal
+const FOLD_CASE = process.platform === "win32" || process.platform === "darwin";
+
 /**
- * The comparable form of a path: forward slashes, lower case, trailing dots
- * and spaces removed from every name. Returns null when the path names an
- * alternate data stream or is otherwise not a plain path.
+ * The comparable form of a path: forward slashes, trailing dots and spaces
+ * removed from every name, lower case where the disk ignores case. Returns
+ * null when the path names an alternate data stream or is otherwise not a
+ * plain path.
+ *
+ * `shortNames: false` also refuses 8.3 short names (PROGRA~1), a second
+ * spelling of a name. That is for what a caller writes. The system's own
+ * folders (workspace, home, temp) may legitimately contain one, such as
+ * C:\Users\RUNNER~1, so resolved paths built on them do not use it.
  */
-export function canonicalPath(p) {
+export function canonicalPath(p, { shortNames = true } = {}) {
   let s = String(p).replace(/\\/g, "/");
   if (s.includes("\0")) return null;
   // a drive letter is the only colon a plain path may hold
@@ -37,10 +47,9 @@ export function canonicalPath(p) {
   if (s.slice(drive.length).includes(":")) return null;
   // network (UNC) paths, and \\?\ and \\.\ device paths, are not plain paths
   if (s.startsWith("//")) return null;
-  // 8.3 short names (PROGRA~1) are a second spelling of a name: not accepted
-  if (/(^|\/)[^/]{1,8}~\d+(\.[^/]{0,3})?(\/|$)/.test(s)) return null;
+  if (!shortNames && /(^|\/)[^/]{1,8}~\d+(\.[^/]{0,3})?(\/|$)/.test(s)) return null;
   s = s.split("/").map((seg) => (seg === "." || seg === ".." ? seg : seg.replace(/[. ]+$/, ""))).join("/");
-  return s.toLowerCase();
+  return FOLD_CASE ? s.toLowerCase() : s;
 }
 
 /** True if `target` resolves inside `root`, comparing canonical forms. */
@@ -69,8 +78,15 @@ export function classifyPath(p, workspace, { write = false, remove = false, home
   const resolvedRaw = path.resolve(workspace || process.cwd(), String(p));
   const written = canonicalPath(p);
   const resolved = canonicalPath(resolvedRaw);
-  if (written === null || resolved === null) return { decision: "refuse", reason: `${p} is not a plain file path (a network or device path, a stream name, a short 8.3 name or a null byte)` };
-  if (SECRET_PATTERNS.some((re) => re.test(written) || re.test(resolved)))
+  // Short names (PROGRA~1) are refused in what the caller adds, not in the
+  // workspace folder's own spelling (C:\Users\RUNNER~1\...): inside the
+  // workspace only the part beyond it is judged, elsewhere the whole path.
+  const ownPart = workspace && inside(workspace, resolvedRaw) ? path.relative(path.resolve(workspace), resolvedRaw) : String(p);
+  const shortName = canonicalPath(ownPart, { shortNames: false }) === null;
+  if (written === null || resolved === null || shortName) return { decision: "refuse", reason: `${p} is not a plain file path (a network or device path, a stream name, a short 8.3 name or a null byte)` };
+  // secret names are matched without regard to case on every system
+  const [w, r] = [written.toLowerCase(), resolved.toLowerCase()];
+  if (SECRET_PATTERNS.some((re) => re.test(w) || re.test(r)))
     return { decision: "refuse", reason: `${p} is a credential or system-secret location` };
   // a workspace that contains the home folder would open the keys and the record to agents
   const workspaceUsable = Boolean(workspace) && !(home && inside(workspace, home));
