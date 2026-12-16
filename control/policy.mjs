@@ -105,7 +105,12 @@ export function decide(call, context = {}) {
 
   // 3 and 4: the mode, then grants.
   if (mode === "plan") return effect === "read" && !risk.risky ? out("run", "read-only call in plan mode") : out("refuse", "plan mode allows read-only calls only");
-  if (mode === "ask") return effect === "read" && !risk.risky ? out("run", "read-only call") : out("ask", risk.reason, { grantKey: null });
+  if (mode === "ask") {
+    if (effect === "read" && !risk.risky) return out("run", "read-only call");
+    // say why in terms the owner can act on: the mode asks for every such call
+    const what = effect === "external" ? "call that reaches outside this machine" : `${effect} call`;
+    return out("ask", `ask mode: every ${what} waits for the owner${risk.risky && risk.reason && !risk.reason.startsWith("declared effect") ? ` (${risk.reason})` : ""}`, { grantKey: null });
+  }
   if (mode === "auto") return out("run", "auto mode");
   // smart
   if (!risk.risky) return out("run", risk.reason);

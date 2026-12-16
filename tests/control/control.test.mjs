@@ -87,6 +87,10 @@ test("each mode decides as documented", () => {
   assert.equal(decide(write, ctx("plan")).action, "refuse");
   assert.equal(decide(read, ctx("ask")).action, "run");
   assert.equal(decide(write, ctx("ask")).action, "ask");
+  assert.match(decide(write, ctx("ask")).reason, /^ask mode: every write call waits/);
+  const lsInAsk = decide({ tool: "run_shell", effect: "write", args: { command: "ls" } }, ctx("ask"));
+  assert.equal(lsInAsk.action, "ask");
+  assert.doesNotMatch(lsInAsk.reason, /read-only commands/, "the reason never says read-only for a call that waits");
   assert.equal(decide(write, ctx("smart")).action, "ask", "a declared write is risky even inside the workspace");
   assert.equal(decide(ext, ctx("smart")).action, "ask");
   assert.equal(decide(ext, ctx("auto")).action, "run");

@@ -1,756 +1,588 @@
-const state = {
-  boot: null,
-  architecture: null,
-  tools: [],
-  agents: [],
-  processes: [],
-  components: [],
-  workflows: [],
-  artifacts: [],
-  memory: [],
-  ledger: [],
-  ledgerVerification: null,
-  chain: [],
-  transmutation: null,
-};
+// Omni Fraymus OS: the owner's web app. No framework, no build step.
+// Everything shown is built with createElement and textContent, never parsed
+// from strings, so nothing an agent, a page or a document says can become
+// markup here.
 
 const $ = (selector) => document.querySelector(selector);
-const $$ = (selector) => [...document.querySelectorAll(selector)];
 
-function node(tag, className, text) {
-  const element = document.createElement(tag);
-  if (className) element.className = className;
-  if (text !== undefined) element.textContent = String(text);
-  return element;
+const state = {
+  screen: "",
+  agents: [],
+  threadId: null,
+  streaming: new Map(), // jobId -> element holding streamed text
+  ledgerBefore: 0,
+  ledgerKind: "",
+};
+
+// ------------------------------------------------------------------ helpers
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === "class") node.className = value;
+    else if (key === "text") node.textContent = String(value);
+    else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value === true ? "" : String(value));
+  }
+  for (const child of children.flat()) {
+    if (child === undefined || child === null || child === false) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
 }
 
-function clear(element) {
-  while (element.firstChild) element.removeChild(element.firstChild);
+function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+  return node;
 }
 
-function showNotice(message, isError = false) {
-  const notice = $("#notice");
-  notice.textContent = message;
-  notice.classList.toggle("error", isError);
-  notice.classList.remove("hidden");
-  clearTimeout(showNotice.timer);
-  showNotice.timer = setTimeout(() => notice.classList.add("hidden"), isError ? 9000 : 5000);
+function when(ms) {
+  if (!ms) return "";
+  const date = typeof ms === "number" ? new Date(ms) : new Date(String(ms));
+  return Number.isNaN(date.getTime()) ? String(ms) : date.toLocaleString();
+}
+
+function notice(message, isError = false) {
+  const box = $("#notice");
+  box.textContent = message;
+  box.classList.toggle("error", isError);
+  box.hidden = false;
+  clearTimeout(notice.timer);
+  notice.timer = setTimeout(() => { box.hidden = true; }, isError ? 10000 : 5000);
+}
+
+function empty(list, text) {
+  clear(list).append(el("li", { class: "empty", text }));
+}
+
+/** Only http(s) links leave the app; anything else is shown as text. */
+function safeHref(url) {
+  try {
+    const parsed = new URL(url, location.href);
+    return ["http:", "https:"].includes(parsed.protocol) ? parsed.href : null;
+  } catch {
+    return null;
+  }
 }
 
 async function api(path, { method = "GET", body } = {}) {
-  const headers = {};
-  if (body !== undefined) {
-    headers["content-type"] = "application/json";
-    headers["x-agentic-os"] = "1";
-  }
-  const response = await fetch(path, {
+  const init = {
     method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok || data.ok === false) {
-    throw new Error(data.error?.message || `${method} ${path} failed with HTTP ${response.status}`);
+    credentials: "same-origin",
+    // The page is served with Referrer-Policy: no-referrer, under which a
+    // browser sends "Origin: null" on POST. The server refuses that, so each
+    // request asks for same-origin: the real Origin goes to this server only.
+    referrerPolicy: "same-origin",
+    headers: {},
+  };
+  if (body !== undefined) {
+    init.headers["content-type"] = "application/json";
+    init.body = JSON.stringify(body);
   }
+  const response = await fetch(path, init);
+  const data = await response.json().catch(() => ({}));
+  if (response.status === 401) {
+    location.href = "/launch";
+    throw new Error("Signed out");
+  }
+  if (!response.ok || data.ok === false) throw new Error(data.error?.message || `${method} ${path} failed (${response.status})`);
   return data;
 }
 
-function shortHash(hash, size = 14) {
-  return hash ? `${hash.slice(0, size)}…` : "—";
-}
-
-function formatBytes(bytes) {
-  if (!Number.isFinite(bytes)) return "—";
-  const units = ["B", "KB", "MB", "GB"];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
+async function attempt(work) {
+  try {
+    return await work();
+  } catch (error) {
+    if (error.message !== "Signed out") notice(error.message, true);
+    return undefined;
   }
-  return `${value.toFixed(value >= 10 || unit === 0 ? 0 : 1)} ${units[unit]}`;
 }
 
-function formatTime(ms) {
-  if (!ms) return "—";
-  return new Date(ms).toLocaleString();
-}
+// ------------------------------------------------------------------ routing
 
-function formatDuration(seconds) {
-  if (!Number.isFinite(seconds)) return "—";
-  if (seconds < 60) return `${Math.floor(seconds)}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
-  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
-}
+const SCREENS = ["chat", "approvals", "inbox", "library", "knowledge", "agents", "record", "settings"];
+const LOADERS = {
+  chat: loadChat,
+  approvals: loadApprovals,
+  inbox: loadInbox,
+  library: async () => {},
+  knowledge: async () => {},
+  agents: loadAgents,
+  record: () => loadLedger(true),
+  settings: loadSettings,
+};
 
-function parseInput(text) {
-  const trimmed = String(text ?? "").trim();
-  if (!trimmed) return "";
-  if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
-  if (["true", "false", "null"].includes(trimmed) || trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith('"')) {
-    try { return JSON.parse(trimmed); } catch { return text; }
+function show(screen, { focus = true } = {}) {
+  if (!SCREENS.includes(screen)) screen = "chat";
+  state.screen = screen;
+  for (const name of SCREENS) $(`#screen-${name}`).hidden = name !== screen;
+  for (const link of document.querySelectorAll(".tabs a")) {
+    if (link.dataset.screen === screen) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
   }
-  return text;
+  document.title = `${screen[0].toUpperCase()}${screen.slice(1)} · Omni Fraymus OS`;
+  if (focus) $(`#h-${screen}`).focus();
+  attempt(LOADERS[screen]);
 }
 
-function pill(text, cls = "neutral") {
-  return node("span", `pill ${cls}`, text);
+window.addEventListener("hashchange", () => show(location.hash.slice(1)));
+
+// ------------------------------------------------------------------ events
+
+function connectEvents() {
+  const source = new EventSource("/api/events");
+  const status = $("#connection");
+  source.onopen = () => { status.textContent = "Live"; status.className = "connection live"; };
+  source.onerror = () => { status.textContent = "Reconnecting"; status.className = "connection lost"; };
+  source.onmessage = (message) => {
+    let event;
+    try { event = JSON.parse(message.data); } catch { return; }
+    onEvent(event);
+  };
 }
 
-function kv(key, value) {
-  const row = node("div", "kv");
-  row.append(node("div", "key", key), node("div", "value", value));
-  return row;
+function onEvent(event) {
+  if (event.type === "text") {
+    if (event.threadId === state.threadId && state.screen === "chat") streamText(event);
+    return;
+  }
+  if (event.type === "approval") {
+    refreshApprovalCount();
+    if (state.screen === "approvals") attempt(loadApprovals);
+    if (state.screen === "inbox") attempt(loadInbox);
+  }
+  if (["message", "job", "tool"].includes(event.type)) {
+    if (state.screen === "chat") {
+      attempt(loadThreads);
+      if (event.threadId && event.threadId === state.threadId && (event.type === "message" || event.status)) attempt(() => openThread(state.threadId, { keepStreams: event.type !== "message" }));
+    }
+    if (state.screen === "inbox") attempt(loadInbox);
+  }
 }
 
-function pre(value) {
-  const element = node("pre");
-  element.textContent = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-  return element;
+async function refreshApprovalCount() {
+  const data = await api("/api/approvals?status=pending").catch(() => null);
+  if (!data) return;
+  const badge = $("#approval-count");
+  const n = data.approvals.length;
+  badge.textContent = String(n);
+  badge.hidden = n === 0;
+  badge.setAttribute("aria-label", `${n} waiting`);
 }
 
-function setConnection(ok, message) {
-  const connection = $("#connection");
-  connection.className = `connection ${ok ? "ok" : "bad"}`;
-  connection.textContent = message;
+// ------------------------------------------------------------------ chat
+
+async function loadAgentsList() {
+  const data = await api("/api/agents");
+  state.agents = data.agents.filter((agent) => !agent.ungated);
+  for (const select of [$("#agent-picker"), $("#token-agent")]) {
+    const current = select.value;
+    clear(select);
+    for (const agent of state.agents) select.append(el("option", { value: agent.id, text: `${agent.id} (${agent.role})` }));
+    if (current) select.value = current;
+  }
 }
 
-async function loadCore() {
-  const [boot, architecture, tools] = await Promise.all([
-    api("/api/boot"),
-    api("/api/architecture"),
-    api("/api/tools"),
-  ]);
-  state.boot = boot;
-  state.architecture = architecture.architecture;
-  state.tools = tools.tools || [];
+async function loadChat() {
+  if (!state.agents.length) await loadAgentsList();
+  await loadThreads();
+  if (state.threadId) await openThread(state.threadId);
+}
+
+async function loadThreads() {
+  const { threads } = await api("/api/threads");
+  const list = clear($("#thread-list"));
+  if (!threads.length) return empty(list, "No conversations yet.");
+  for (const thread of threads) {
+    const button = el("button", { type: "button", onclick: () => attempt(() => openThread(thread.id)) }, thread.title || thread.id);
+    if (thread.id === state.threadId) button.setAttribute("aria-current", "true");
+    list.append(el("li", {}, button));
+  }
+}
+
+function messageRole(message) {
+  const role = message.role || message.author || message.from || "agent";
+  return ["owner", "user", "operator"].includes(role) ? "owner" : role;
+}
+
+function renderSources(sources) {
+  if (!Array.isArray(sources) || !sources.length) return null;
+  const items = sources.map((source) => {
+    const title = source.title || source.path || source.url || "source";
+    let link;
+    const href = source.url ? safeHref(source.url) : null;
+    if (href) link = el("a", { href, rel: "noopener noreferrer", target: "_blank" }, title);
+    else if (source.book && source.path) link = el("a", { href: "#library", onclick: (e) => { e.preventDefault(); location.hash = "#library"; attempt(() => readPage(source.book, source.path)); } }, title);
+    else link = el("span", {}, title);
+    return el("li", {}, link, source.quote ? el("blockquote", {}, source.quote) : null);
+  });
+  return el("div", { class: "sources" }, el("strong", {}, "Sources"), el("ol", {}, items));
+}
+
+function renderMessage(message) {
+  const role = messageRole(message);
+  const text = message.text ?? message.content ?? "";
+  return el("li", { class: `message ${role === "owner" ? "owner" : "agent"}` },
+    el("p", { class: "who" }, role === "owner" ? "You" : (message.agent || role), message.created ? ` · ${when(message.created)}` : ""),
+    el("p", { class: "text" }, typeof text === "string" ? text : JSON.stringify(text, null, 2)),
+    renderSources(message.sources));
+}
+
+async function openThread(id, { keepStreams = false } = {}) {
+  const { thread } = await api(`/api/threads/${encodeURIComponent(id)}`);
+  state.threadId = thread.id;
+  if (!keepStreams) state.streaming.clear();
+  $("#thread-title").textContent = `${thread.title || "Conversation"} · with ${thread.agent}`;
+  if (thread.agent) $("#agent-picker").value = thread.agent;
+  const list = clear($("#messages"));
+  for (const message of thread.messages || []) list.append(renderMessage(message));
+  for (const node of state.streaming.values()) list.append(node);
+  await loadThreads();
+}
+
+function streamText(event) {
+  const piece = event.delta ?? event.text ?? event.chunk ?? "";
+  let node = state.streaming.get(event.jobId);
+  if (!node) {
+    node = el("li", { class: "message agent streaming" }, el("p", { class: "who" }, event.agent || "Agent"), el("p", { class: "text" }));
+    state.streaming.set(event.jobId, node);
+    $("#messages").append(node);
+  }
+  node.querySelector(".text").textContent += piece;
+  if (event.done) {
+    node.classList.remove("streaming");
+    state.streaming.delete(event.jobId);
+  }
+}
+
+$("#new-thread").addEventListener("click", () => {
+  state.threadId = null;
+  state.streaming.clear();
+  clear($("#messages"));
+  $("#thread-title").textContent = "A new conversation.";
+  for (const button of document.querySelectorAll("#thread-list button")) button.removeAttribute("aria-current");
+  $("#composer-text").focus();
+});
+
+$("#composer").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const textarea = $("#composer-text");
+  const text = textarea.value.trim();
+  if (!text) return;
+  const agent = $("#agent-picker").value;
+  const button = event.target.querySelector("button[type=submit]");
+  button.disabled = true;
+  attempt(async () => {
+    const out = state.threadId
+      ? await api(`/api/threads/${encodeURIComponent(state.threadId)}/messages`, { method: "POST", body: { text, agent } })
+      : await api("/api/messages", { method: "POST", body: { text, agent } });
+    textarea.value = "";
+    state.threadId = out.threadId;
+    await openThread(out.threadId);
+  }).finally(() => { button.disabled = false; textarea.focus(); });
+});
+
+$("#composer-text").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) $("#composer").requestSubmit();
+});
+
+// ------------------------------------------------------------------ approvals
+
+function approvalCard(approval, { decide = true } = {}) {
+  const reasonId = `reason-${approval.id}`;
+  const card = el("li", { class: "card" },
+    el("h3", {}, el("code", {}, approval.tool || approval.action),
+      approval.floor ? el("span", { class: "badge floor", text: `Floor: ${approval.floorClass} (always asks)` }) : null,
+      el("span", { class: `badge ${approval.status === "pending" ? "warn" : "ok"}`, text: approval.status })),
+    el("dl", { class: "facts" },
+      el("dt", {}, "Agent"), el("dd", {}, approval.agent),
+      el("dt", {}, "Why it asked"), el("dd", {}, approval.reason || "not recorded"),
+      el("dt", {}, "Asked"), el("dd", {}, when(approval.created)),
+      approval.status === "pending"
+        ? [el("dt", {}, "Expires"), el("dd", {}, when(approval.expires))]
+        : [el("dt", {}, "Decided"), el("dd", {}, `${approval.decidedBy || ""} ${when(approval.decidedAt)} ${approval.decisionReason || ""}`.trim())]),
+    el("p", { class: "small muted" }, "Exact arguments:"),
+    el("pre", {}, JSON.stringify(approval.arguments, null, 2)));
+  if (decide && approval.status === "pending") {
+    const input = el("input", { id: reasonId, type: "text", maxlength: "1000" });
+    const decideWith = (decision) => attempt(async () => {
+      await api(`/api/approvals/${encodeURIComponent(approval.id)}/decide`, { method: "POST", body: { decision, reason: input.value } });
+      notice(decision === "approved" ? `Approved ${approval.tool}: that exact call may run once.` : `Denied ${approval.tool}.`);
+      refreshApprovalCount();
+      if (state.screen === "approvals") await loadApprovals();
+      if (state.screen === "inbox") await loadInbox();
+    });
+    card.append(
+      el("label", { for: reasonId }, "Note (optional)"),
+      el("div", { class: "row" }, input),
+      el("div", { class: "row" },
+        el("button", { type: "button", onclick: () => decideWith("approved") }, `Approve ${approval.tool || ""}`.trim()),
+        el("button", { type: "button", class: "deny", onclick: () => decideWith("denied") }, "Deny")));
+  }
+  return card;
+}
+
+async function loadApprovals() {
+  const status = $("#approval-filter").value;
+  const { approvals } = await api(`/api/approvals?status=${encodeURIComponent(status)}`);
+  const list = clear($("#approval-list"));
+  if (!approvals.length) return empty(list, status === "pending" ? "Nothing is waiting for you." : "None.");
+  for (const approval of approvals) list.append(approvalCard(approval));
+}
+$("#approval-filter").addEventListener("change", () => attempt(loadApprovals));
+
+// ------------------------------------------------------------------ inbox
+
+function jobItem(job) {
+  return el("li", {},
+    el("strong", {}, job.title || job.kind || `Job ${job.id}`), " ",
+    el("span", { class: "badge" }, job.status), " ",
+    el("span", { class: "muted small" }, [job.agent, when(job.finished ?? job.finishedAt ?? job.updated ?? job.created)].filter(Boolean).join(" · ")),
+    job.error ? el("p", { class: "small" }, String(job.error?.message ?? job.error)) : null,
+    job.threadId ? el("p", { class: "small" }, el("a", { href: "#chat", onclick: () => { state.threadId = job.threadId; } }, "Open the conversation")) : null);
+}
+
+async function loadInbox() {
+  const inbox = await api("/api/inbox");
+  const approvals = clear($("#inbox-approvals"));
+  if (!inbox.approvals.length) empty(approvals, "Nothing is waiting for you.");
+  for (const approval of inbox.approvals) approvals.append(approvalCard(approval));
+  for (const [id, jobs, none] of [["#inbox-waiting", inbox.waiting, "No job is waiting."], ["#inbox-failed", inbox.failed, "Nothing failed."], ["#inbox-finished", inbox.finished, "Nothing finished in the last day."]]) {
+    const list = clear($(id));
+    if (!jobs.length) empty(list, none);
+    for (const job of jobs) list.append(jobItem(job));
+  }
+}
+
+// ------------------------------------------------------------------ library
+
+function resultList(results) {
+  if (Array.isArray(results)) return results;
+  if (results && Array.isArray(results.results)) return results.results;
+  if (results && Array.isArray(results.hits)) return results.hits;
+  return [];
+}
+
+$("#library-search").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const q = $("#library-q").value.trim();
+  attempt(async () => {
+    const { results } = await api(`/api/library/search?q=${encodeURIComponent(q)}`);
+    const list = clear($("#library-results"));
+    const rows = resultList(results);
+    if (!rows.length) return empty(list, "No pages found.");
+    for (const row of rows) {
+      const open = el("button", { type: "button", class: "quiet", onclick: () => attempt(() => readPage(row.book, row.path)) }, row.title || row.path);
+      list.append(el("li", {}, open, row.book ? el("span", { class: "muted small" }, ` ${row.book}`) : null, row.snippet ? el("p", { class: "small" }, row.snippet) : null));
+    }
+  });
+});
+
+async function readPage(book, path) {
+  const { page } = await api(`/api/library/page?book=${encodeURIComponent(book)}&path=${encodeURIComponent(path)}`);
+  const reader = clear($("#library-reader"));
+  reader.hidden = false;
+  const heading = el("h2", { tabindex: "-1" }, page.title || path);
+  reader.append(heading, el("p", { class: "muted small" }, `${book} · ${path}`), el("div", { class: "body" }, page.text ?? page.content ?? JSON.stringify(page, null, 2)));
+  heading.focus();
+}
+
+$("#place-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const q = $("#place-q").value.trim();
+  attempt(async () => {
+    const { answer } = await api(`/api/places?q=${encodeURIComponent(q)}`);
+    const box = clear($("#place-answer"));
+    const text = typeof answer === "string" ? answer : answer?.answer ?? answer?.text;
+    box.append(el("p", {}, text || "No answer."));
+    if (answer && typeof answer === "object") {
+      const sources = renderSources(answer.sources);
+      if (sources) box.append(sources);
+      box.append(el("details", {}, el("summary", {}, "Details"), el("pre", {}, JSON.stringify(answer, null, 2))));
+    }
+  });
+});
+
+// ------------------------------------------------------------------ knowledge
+
+$("#knowledge-search").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const q = $("#knowledge-q").value.trim();
+  attempt(async () => {
+    const { results } = await api(`/api/knowledge/search?q=${encodeURIComponent(q)}`);
+    const box = clear($("#knowledge-results"));
+    const rows = resultList(results);
+    if (results?.answer) box.append(el("p", {}, results.answer));
+    if (results?.fallback) box.append(el("p", { class: "muted small" }, `Nothing close enough in your documents; the library was searched instead (${typeof results.fallback === "string" ? results.fallback : "library"}).`));
+    if (!rows.length && !results?.answer) return box.append(el("p", { class: "empty" }, "Nothing found."));
+    const list = el("ol", { class: "list" });
+    for (const row of rows) {
+      list.append(el("li", {},
+        el("strong", {}, row.title || row.source || row.path || "passage"),
+        row.score !== undefined ? el("span", { class: "muted small" }, ` score ${Number(row.score).toFixed(3)}`) : null,
+        el("blockquote", {}, row.text ?? row.quote ?? row.snippet ?? "")));
+    }
+    box.append(list);
+  });
+});
+
+$("#knowledge-add").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const title = $("#knowledge-title").value.trim();
+  const text = $("#knowledge-text").value;
+  attempt(async () => {
+    await api("/api/knowledge/ingest", { method: "POST", body: { title, text } });
+    event.target.reset();
+    notice(`Added "${title}" to knowledge.`);
+  });
+});
+
+// ------------------------------------------------------------------ agents
+
+function agentCard(agent, modes) {
+  const selectId = `mode-${agent.id}`;
+  const grantId = `grant-${agent.id}`;
+  const select = el("select", { id: selectId }, modes.map((mode) => el("option", { value: mode, selected: mode === agent.requestedMode }, mode)));
+  const grantInput = el("input", { id: grantId, type: "text", placeholder: "tool:web_search", maxlength: "300" });
+  const grants = agent.grants.length
+    ? agent.grants.map((grant) => el("li", {}, el("code", {}, grant.key), " ",
+      el("button", { type: "button", class: "deny", onclick: () => attempt(async () => {
+        await api("/api/grants", { method: "DELETE", body: { key: grant.key, agent: agent.id } });
+        await loadAgents();
+      }) }, `Revoke ${grant.key}`)))
+    : [el("li", { class: "empty" }, "No grants.")];
+  return el("li", { class: "card" },
+    el("h3", {}, agent.id, el("span", { class: "muted small" }, agent.role)),
+    agent.description ? el("p", { class: "small" }, agent.description) : null,
+    el("dl", { class: "facts" },
+      el("dt", {}, "Cert level"), el("dd", {}, `${agent.certLevel} (streak ${agent.cert?.currentStreak ?? 0})`),
+      el("dt", {}, "Requested mode"), el("dd", {}, agent.requestedMode),
+      el("dt", {}, "Effective mode"), el("dd", {}, agent.effectiveMode, agent.modeLowered ? el("span", { class: "muted small" }, ` (${agent.modeLowered})`) : null),
+      el("dt", {}, "Tools"), el("dd", { class: "small" }, agent.defaultTools.join(", ") || "none")),
+    el("div", { class: "row" },
+      el("label", { for: selectId }, "Mode"), select,
+      el("button", { type: "button", onclick: () => attempt(async () => {
+        const out = await api(`/api/agents/${encodeURIComponent(agent.id)}/mode`, { method: "POST", body: { mode: select.value } });
+        notice(`${agent.id}: requested ${out.agent.requestedMode}, effective ${out.agent.effectiveMode}.`);
+        await loadAgents();
+      }) }, "Set mode")),
+    el("p", { class: "small muted" }, "Always allowed (grants apply in smart mode only and never cover a floor):"),
+    el("ul", { class: "list" }, grants),
+    el("div", { class: "row" },
+      el("label", { for: grantId }, "New grant"), grantInput,
+      el("button", { type: "button", class: "quiet", onclick: () => attempt(async () => {
+        await api("/api/grants", { method: "POST", body: { key: grantInput.value.trim(), agent: agent.id } });
+        await loadAgents();
+      }) }, "Grant")));
 }
 
 async function loadAgents() {
-  state.agents = (await api("/api/agents")).agents || [];
+  await loadAgentsList();
+  const { agents, modes } = await api("/api/agents");
+  const list = clear($("#agent-list"));
+  for (const agent of agents.filter((a) => !a.ungated)) list.append(agentCard(agent, modes));
+  await loadTokens();
 }
 
-async function loadProcesses() {
-  const status = $("#process-filter")?.value || "";
-  state.processes = (await api(`/api/processes?limit=100${status ? `&status=${encodeURIComponent(status)}` : ""}`)).processes || [];
-}
-
-async function loadComposer() {
-  const [components, workflows] = await Promise.all([api("/api/components"), api("/api/workflows")]);
-  state.components = components.components || [];
-  state.workflows = workflows.workflows || [];
-}
-
-async function loadArtifacts() {
-  state.artifacts = (await api("/api/registry")).artifacts || [];
-}
-
-async function loadMemory(query = "") {
-  state.memory = (await api(`/api/memory?limit=100${query ? `&query=${encodeURIComponent(query)}` : ""}`)).memory || [];
-}
-
-async function loadLedger() {
-  const kind = $("#ledger-kind")?.value.trim() || "";
-  const [verification, ledger] = await Promise.all([
-    api("/api/ledger/verify"),
-    api(`/api/ledger?limit=160${kind ? `&kind=${encodeURIComponent(kind)}` : ""}`),
-  ]);
-  state.ledgerVerification = verification.verification;
-  state.ledger = ledger.ledger || [];
-}
-
-function renderCards() {
-  const container = $("#boot-cards");
-  clear(container);
-  const boot = state.boot;
-  if (!boot) return;
-  const cards = [
-    ["Agents", boot.counts?.agents ?? 0, "registered operating identities"],
-    ["Processes", boot.counts?.processes ?? 0, Object.entries(boot.processes || {}).map(([k, v]) => `${k}: ${v}`).join(" · ") || "no process rows"],
-    ["Artifacts", boot.counts?.artifacts ?? 0, "signed registry entries"],
-    ["Ledger", boot.ledger?.ok ? "verified" : "failed", `${boot.ledger?.count ?? 0} entries · head ${shortHash(boot.ledger?.head)}`],
-  ];
-  for (const [label, value, detail] of cards) {
-    const card = node("div", "card");
-    card.append(node("div", "label", label), node("div", "value", value), node("div", "detail", detail));
-    container.append(card);
+async function loadTokens() {
+  const { tokens } = await api("/api/agent-tokens");
+  const list = clear($("#token-list"));
+  if (!tokens.length) return empty(list, "No agent tokens.");
+  for (const token of tokens) {
+    list.append(el("li", {},
+      el("strong", {}, token.label || "(no label)"), ` acts as ${token.agent}`,
+      el("span", { class: "muted small" }, ` · made ${when(token.created)}${token.lastUsed ? ` · last used ${when(token.lastUsed)}` : ""} `),
+      token.revoked
+        ? el("span", { class: "badge" }, "revoked")
+        : el("button", { type: "button", class: "deny", onclick: () => attempt(async () => {
+          await api(`/api/agent-tokens/${encodeURIComponent(token.id)}`, { method: "DELETE" });
+          await loadTokens();
+        }) }, `Revoke ${token.label || "token"}`)));
   }
 }
 
-function renderOverview() {
-  renderCards();
-  const arch = $("#architecture");
-  clear(arch);
-  if (state.architecture) {
-    arch.append(
-      kv("Abstraction", state.architecture.abstraction),
-      kv("Users", (state.architecture.users || []).map((x) => `${x.id} (${x.role})`).join("; ")),
-      kv("Processes", state.architecture.processes),
-      kv("System calls", state.architecture.systemCalls),
-      kv("Programs", state.architecture.programs),
-      kv("Security", state.architecture.security),
-      kv("Observability", state.architecture.observability),
-      kv("Storage plane", "4 KiB file-backed slab: read-only weights/n-gram region, KV ring, append-only binary WAL, reserved ECS registry region"),
-    );
-  }
-  const resources = $("#resources");
-  clear(resources);
-  const r = state.boot?.resources;
-  if (r) {
-    $("#uptime-pill").textContent = `uptime ${formatDuration(r.uptime)}`;
-    const metrics = [
-      ["RSS", r.rss, r.totalMemory],
-      ["Heap", r.heapUsed, r.rss || r.totalMemory],
-      ["Free memory", r.freeMemory, r.totalMemory],
-    ];
-    for (const [label, value, max] of metrics) {
-      const row = node("div", "metric");
-      const head = node("div", "metric-head");
-      head.append(node("span", "", label), node("span", "", `${formatBytes(value)} / ${formatBytes(max)}`));
-      const meter = node("div", "meter");
-      const fill = node("span");
-      fill.style.width = `${Math.max(2, Math.min(100, (value / Math.max(1, max)) * 100))}%`;
-      meter.append(fill);
-      row.append(head, meter);
-      resources.append(row);
-    }
-    resources.append(kv("Node", r.node), kv("Runtime home", r.home), kv("CPUs", r.cpus));
-  }
-
-  const nvmeBox = $("#nvme-telemetry");
-  clear(nvmeBox);
-  const nvme = state.boot?.nvme;
-  if (nvme) {
-    $("#nvme-pill").textContent = nvme.wal?.ok ? "WAL verified" : "WAL failed";
-    $("#nvme-pill").className = `pill ${nvme.wal?.ok ? "ok" : "bad"}`;
-    nvmeBox.append(
-      kv("Implementation", nvme.implementation),
-      kv("Slab", `${formatBytes(nvme.bytes)} � page ${formatBytes(nvme.pageBytes)} � generation ${nvme.generation}`),
-      kv("Weights/n-gram", `${formatBytes(nvme.layout.weights.bytes)} at page ${nvme.layout.weights.startPage}`),
-      kv("KV ring", `${nvme.kvRing.slots} slots � ${formatBytes(nvme.kvRing.slotBytes)} � cursor ${nvme.kvRing.cursor}`),
-      kv("Binary WAL", `${nvme.wal.validRecords} valid records � head page ${nvme.wal.superblockHead} � tip ${shortHash(nvme.wal.tip, 18)}`),
-      kv("Prefetch", `${nvme.prefetch.operations} operations � ${nvme.prefetch.residentPages} resident pages`),
-      kv("Boundary", nvme.limitations.join(" ")),
-    );
-  }
-
-  const catalog = $("#tool-catalog");
-  clear(catalog);
-  $("#tool-count").textContent = `${state.tools.length} tools`;
-  for (const tool of state.tools) {
-    const card = node("div", "tool");
-    const title = node("strong", "", tool.name);
-    const desc = node("p", "", tool.description || "No description");
-    const effect = pill(tool.effect, tool.effect === "read" ? "ok" : tool.effect === "write" ? "write" : "neutral");
-    effect.classList.add("effect");
-    card.append(title, desc, effect);
-    catalog.append(card);
-  }
-}
-
-function renderAgents() {
-  const list = $("#agent-list");
-  clear(list);
-  $("#agent-count").textContent = String(state.agents.length);
-  if (!state.agents.length) list.append(node("div", "item-body muted", "No agents registered."));
-  for (const agent of state.agents) {
-    const item = node("div", "item");
-    const head = node("div", "item-head");
-    head.append(node("div", "item-title", agent.id), pill(agent.status || "registered", agent.status === "resident" ? "ok" : "neutral"));
-    const body = node("div", "item-body", `${agent.role}${agent.description ? ` — ${agent.description}` : ""}`);
-    const caps = node("div", "cap-list");
-    for (const cap of agent.capabilities || []) caps.append(node("span", "cap", cap));
-    const meta = node("div", "item-meta");
-    meta.append(pill(`updated ${formatTime(agent.updated)}`));
-    item.append(head, body, caps, meta);
-    list.append(item);
-  }
-}
-
-function processStatusPill(status) {
-  const cls = status === "completed" ? "ok" : status === "failed" ? "bad" : status === "running" ? "" : "neutral";
-  return pill(status, cls);
-}
-
-function renderProcesses() {
-  const list = $("#process-list");
-  clear(list);
-  $("#process-count").textContent = String(state.processes.length);
-  if (!state.processes.length) list.append(node("div", "item-body muted", "No processes in this view."));
-  for (const process of state.processes) {
-    const item = node("div", "item");
-    const head = node("div", "item-head");
-    const title = node("div", "item-title", `${process.kind} · ${process.id.slice(0, 8)}`);
-    head.append(title, processStatusPill(process.status));
-    const body = node("div", "item-body");
-    body.textContent = `agent ${process.agent} · created ${formatTime(process.created)}${process.error ? ` · error: ${process.error}` : ""}`;
-    const meta = node("div", "item-meta");
-    meta.append(pill(`priority ${process.priority}`), pill(`${(process.trace || []).length} trace events`));
-    if (process.status === "queued") {
-      const cancel = node("button", "button danger small", "Cancel");
-      cancel.type = "button";
-      cancel.addEventListener("click", async () => {
-        try {
-          await api(`/api/processes/${process.id}/cancel`, { method: "POST", body: {} });
-          showNotice(`Cancelled process ${process.id}`);
-          await refreshProcesses();
-        } catch (error) { showNotice(error.message, true); }
-      });
-      meta.append(cancel);
-    }
-    item.append(head, body, meta);
-    if (process.result) item.append(pre(process.result));
-    if (process.error) item.append(pre({ error: process.error, trace: process.trace }));
-    list.append(item);
-  }
-}
-
-function workflowOptions(select) {
-  clear(select);
-  for (const workflow of state.workflows) {
-    const option = node("option", "", `${workflow.name} (${workflow.inputType}→${workflow.outputType})`);
-    option.value = workflow.name;
-    select.append(option);
-  }
-}
-
-function renderComponents() {
-  const list = $("#component-list");
-  clear(list);
-  $("#component-count").textContent = String(state.components.length);
-  const picker = $("#component-picker");
-  clear(picker);
-  for (const component of state.components) {
-    const card = node("div", "component");
-    card.append(
-      node("strong", "", `${component.name}@${component.version}`),
-      node("div", "signature", `${component.manifest.input} → ${component.output}`),
-      node("div", "item-body", component.manifest.description || component.manifest.operation),
-    );
-    const meta = node("div", "item-meta");
-    meta.append(pill(component.manifest.operation), pill(shortHash(component.hash, 10)));
-    card.append(meta);
-    list.append(card);
-    const option = node("option", "", `${component.name} (${component.manifest.input}→${component.manifest.output})`);
-    option.value = component.name;
-    picker.append(option);
-  }
-}
-
-function renderChain() {
-  const container = $("#chain-steps");
-  clear(container);
-  container.classList.toggle("empty", state.chain.length === 0);
-  if (!state.chain.length) {
-    container.textContent = "No steps yet.";
-    return;
-  }
-  state.chain.forEach((name, index) => {
-    const row = node("div", "chain-step");
-    row.append(node("span", "", `${index + 1}. ${name}`));
-    const remove = node("button", "button danger small", "Remove");
-    remove.type = "button";
-    remove.addEventListener("click", () => {
-      state.chain.splice(index, 1);
-      renderChain();
-    });
-    row.append(remove);
-    container.append(row);
+$("#token-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  attempt(async () => {
+    const { token } = await api("/api/agent-tokens", { method: "POST", body: { agent: $("#token-agent").value, label: $("#token-label").value } });
+    const box = clear($("#token-shown"));
+    box.append(el("p", {}, `Token for ${token.agent}. It is shown once: copy it now.`), el("pre", {}, token.token));
+    event.target.reset();
+    await loadTokens();
   });
-}
+});
 
-function renderWorkflows() {
-  const list = $("#workflow-list");
-  clear(list);
-  $("#workflow-count").textContent = String(state.workflows.length);
-  workflowOptions($("#workflow-run-select"));
-  workflowOptions($("#workflow-process-select"));
-  if (!state.workflows.length) list.append(node("div", "item-body muted", "No persistent workflows yet."));
-  for (const workflow of state.workflows) {
-    const item = node("div", "item");
-    const head = node("div", "item-head");
-    head.append(node("div", "item-title", workflow.name), pill(`${workflow.inputType} → ${workflow.outputType}`, "ok"));
-    const body = node("div", "item-body", `${workflow.chain.length} steps · agent ${workflow.agent} · created ${formatTime(workflow.created)}`);
-    const meta = node("div", "item-meta");
-    meta.append(pill(`sample ${JSON.stringify(workflow.verification?.output)}`), pill(`chain ${shortHash(workflow.verification?.chainHash, 10)}`));
-    item.append(head, body, meta, pre(workflow.chain));
-    list.append(item);
-  }
-}
+// ------------------------------------------------------------------ record
 
-function renderComposer() {
-  renderComponents();
-  renderChain();
-  renderWorkflows();
-}
-
-function renderVerification() {
-  const summary = $("#verification-summary");
-  const ir = $("#ir-summary");
-  clear(summary);
-  clear(ir);
-  const result = state.transmutation;
-  if (!result) {
-    summary.textContent = "Run a transmutation to inspect evidence.";
-    summary.className = "verification-summary muted";
-    $("#verification-pill").textContent = "idle";
-    return;
-  }
-  const pass = result.verification?.summary?.pass;
-  $("#verification-pill").textContent = pass ? "pass" : "not proven";
-  $("#verification-pill").className = `pill ${pass ? "ok" : "bad"}`;
-  summary.className = "verification-summary";
-  summary.append(
-    node("strong", "", pass ? "Executed verification passed for available executable targets." : "Verification did not prove all executable forms."),
-    pre(result.verification || {}),
-  );
-  ir.append(
-    kv("IR hash", result.irHash),
-    kv("Source hash", result.sourceHash),
-    kv("VSA fingerprint", `${result.vsa?.hash} · energy ${result.vsa?.energy}`),
-    kv("Evaluation", JSON.stringify(result.evaluation)),
-  );
-}
-
-function renderForms() {
-  const container = $("#forms");
-  clear(container);
-  const forms = state.transmutation?.forms || {};
-  const entries = Object.entries(forms);
-  container.classList.toggle("empty", entries.length === 0);
-  if (!entries.length) {
-    container.textContent = "No forms yet.";
-    return;
-  }
-  container.classList.remove("empty");
-  for (const [name, form] of entries) {
-    const section = node("section", "form-output");
-    const head = node("header");
-    const verification = state.transmutation.verification?.[name];
-    const status = verification?.status || (form.error ? "not-emitted" : "emitted");
-    head.append(node("strong", "", name), pill(status, verification?.pass === true ? "ok" : form.error ? "bad" : "neutral"));
-    section.append(head);
-    if (form.error) section.append(pre(form.error));
-    else if (form.source) section.append(pre(form.source));
-    else section.append(pre(form.output ?? form));
-    container.append(section);
-  }
-}
-
-function renderArtifacts() {
-  const list = $("#artifact-list");
-  clear(list);
-  $("#artifact-count").textContent = String(state.artifacts.length);
-  if (!state.artifacts.length) list.append(node("div", "item-body muted", "No artifacts registered."));
-  for (const artifact of state.artifacts) {
-    const item = node("div", "item");
-    const head = node("div", "item-head");
-    head.append(node("div", "item-title", artifact.id), pill(artifact.status, artifact.status === "active" ? "ok" : "neutral"));
-    const body = node("div", "item-body", `hash ${artifact.hash}`);
-    const meta = node("div", "item-meta");
-    meta.append(pill(artifact.kind), pill(formatTime(artifact.created)));
-    const verify = node("button", "button secondary small", "Verify");
-    verify.type = "button";
-    verify.addEventListener("click", async () => {
-      try {
-        const result = await api(`/api/registry/verify?name=${encodeURIComponent(artifact.name)}&version=${encodeURIComponent(artifact.version)}`);
-        showNotice(`${artifact.id}: ${result.verification.ok ? "verified" : "verification failed"}\n${JSON.stringify(result.verification, null, 2)}`, !result.verification.ok);
-      } catch (error) { showNotice(error.message, true); }
-    });
-    meta.append(verify);
-    item.append(head, body, meta, pre(artifact.manifest));
-    list.append(item);
-  }
-}
-
-function renderMemory() {
-  const list = $("#memory-list");
-  clear(list);
-  $("#memory-count").textContent = String(state.memory.length);
-  if (!state.memory.length) list.append(node("div", "item-body muted", "No memory rows in this view."));
-  for (const memory of state.memory) {
-    const item = node("div", "item");
-    const head = node("div", "item-head");
-    head.append(node("div", "item-title", `${memory.agent} · ${memory.kind}`), pill(shortHash(memory.hash, 12)));
-    const body = node("div", "item-body", memory.content);
-    const meta = node("div", "item-meta");
-    meta.append(pill(formatTime(memory.created)), pill(`metadata ${Object.keys(memory.metadata || {}).length}`));
-    item.append(head, body, meta);
-    if (Object.keys(memory.metadata || {}).length) item.append(pre(memory.metadata));
-    list.append(item);
-  }
-}
-
-function renderAudit() {
-  const cards = $("#audit-cards");
-  clear(cards);
-  const verification = state.ledgerVerification;
-  const entries = verification?.count ?? 0;
-  const errors = verification?.errors?.length ?? 0;
-  const head = verification?.head || "";
-  for (const [label, value, detail] of [
-    ["Chain state", verification?.ok ? "verified" : "failed", verification?.ok ? "all rows pass hash and signature verification" : "inspect errors before trusting audit state"],
-    ["Entries", entries, `${errors} verification errors`],
-    ["Head", shortHash(head, 20), head || "—"],
-  ]) {
-    const card = node("div", "card");
-    card.append(node("div", "label", label), node("div", "value", value), node("div", "detail", detail));
-    cards.append(card);
-  }
-  const pillElement = $("#ledger-pill");
-  pillElement.textContent = verification?.ok ? `verified · ${entries}` : "failed";
-  pillElement.className = `pill ${verification?.ok ? "ok" : "bad"}`;
+async function loadLedger(reset = false) {
+  if (reset) state.ledgerBefore = 0;
+  const params = new URLSearchParams({ limit: "50" });
+  if (state.ledgerKind) params.set("kind", state.ledgerKind);
+  if (state.ledgerBefore) params.set("before", String(state.ledgerBefore));
+  const { ledger } = await api(`/api/ledger?${params}`);
   const list = $("#ledger-list");
-  clear(list);
-  for (const row of state.ledger) {
-    const line = node("div", "ledger-row");
-    line.append(
-      node("span", "hash", `#${row.seq}`),
-      node("span", "kind", row.kind),
-      node("span", "actor", row.actor),
-      node("span", "payload", `${JSON.stringify(row.payload)} · ${shortHash(row.hash, 18)}`),
-    );
-    list.append(line);
+  if (reset) clear(list);
+  for (const row of ledger) {
+    list.append(el("li", {},
+      el("div", { class: "head" }, el("span", { class: "mono" }, `#${row.seq}`), el("span", { class: "kind" }, row.kind), el("span", {}, row.actor), el("span", { class: "muted small" }, when(row.at))),
+      el("details", {}, el("summary", {}, "Payload"), el("pre", {}, JSON.stringify(row.payload, null, 2)))));
   }
+  if (ledger.length) state.ledgerBefore = ledger.at(-1).seq;
+  $("#ledger-more").hidden = ledger.length < 50;
+  if (reset && !ledger.length) empty(list, "No entries.");
 }
 
-async function refreshOverview() {
-  await loadCore();
-  renderOverview();
+$("#ledger-filter").addEventListener("submit", (event) => {
+  event.preventDefault();
+  state.ledgerKind = $("#ledger-kind").value.trim();
+  attempt(() => loadLedger(true));
+});
+$("#ledger-more").addEventListener("click", () => attempt(() => loadLedger(false)));
+
+$("#verify").addEventListener("click", () => attempt(async () => {
+  const { verification: v } = await api("/api/ledger/verify");
+  const box = clear($("#verify-result"));
+  box.append(
+    el("p", {}, el("span", { class: `badge ${v.ok ? "ok" : "floor"}` }, v.ok ? "Verified" : "Problems found")),
+    el("dl", { class: "facts" },
+      el("dt", {}, "Ledger"), el("dd", {}, v.ledger.ok ? `${v.ledger.count} signed entries, chain intact` : `${v.ledger.errors.length} damaged entries`),
+      el("dt", {}, "Binary log"), el("dd", {}, v.wal.ok ? "intact" : (v.wal.error || v.wal.action || "damaged")),
+      el("dt", {}, "Mirror"), el("dd", {}, v.mirror.ok ? `matches the ledger (${v.mirror.rows} rows)` : (v.mirror.error || `${v.mirror.missing} missing, ${v.mirror.orphans} extra`))));
+  if (v.ledger.notCovered?.length) box.append(el("details", {}, el("summary", {}, "What a pass does not prove"), el("ul", {}, v.ledger.notCovered.map((line) => el("li", {}, line)))));
+}));
+
+// ------------------------------------------------------------------ settings
+
+async function loadSettings() {
+  const { settings } = await api("/api/settings");
+  $("#settings-json").value = JSON.stringify(settings, null, 2);
 }
 
-async function refreshAgents() {
-  await loadAgents();
-  renderAgents();
-}
-
-async function refreshProcesses() {
-  await loadProcesses();
-  renderProcesses();
-}
-
-async function refreshComposer() {
-  await loadComposer();
-  renderComposer();
-}
-
-async function refreshRegistry() {
-  await loadArtifacts();
-  renderArtifacts();
-}
-
-async function refreshMemory() {
-  await loadMemory($("#memory-query")?.value.trim() || "");
-  renderMemory();
-}
-
-async function refreshAudit() {
-  await loadLedger();
-  renderAudit();
-}
-
-async function refreshAll() {
-  await refreshOverview();
-  await Promise.all([refreshAgents(), refreshProcesses(), refreshComposer(), refreshRegistry(), refreshMemory(), refreshAudit()]);
-}
-
-function formData(form) {
-  return Object.fromEntries(new FormData(form).entries());
-}
-
-function bindNavigation() {
-  const titles = {
-    overview: ["Overview", "Kernel, architecture, resources, and signed evidence."],
-    agents: ["Agents", "Operating identities, capabilities, and registration."],
-    processes: ["Processes", "Durable scheduler rows and bounded task intake."],
-    composer: ["Composer", "Typed components, socket-checked chains, and persistent programs."],
-    transmuter: ["Transmuter", "Bounded arithmetic DSL compilation and honest verification."],
-    registry: ["Registry", "Signed immutable artifact manifests."],
-    memory: ["Memory", "Bounded non-secret memory with hashes and receipts."],
-    audit: ["Audit", "Signed hash-chained operating evidence."],
-  };
-  const activate = (view) => {
-    if (!titles[view]) return;
-    const button = $(`#nav button[data-view='${view}']`);
-    $$("#nav button").forEach((x) => x.classList.toggle("active", x === button));
-    $$(".view").forEach((x) => x.classList.toggle("active", x.id === `view-${view}`));
-    $("#view-title").textContent = titles[view][0];
-    $("#view-subtitle").textContent = titles[view][1];
-  };
-  $("#nav").addEventListener("click", (event) => {
-    const button = event.target.closest("button[data-view]");
-    if (button) activate(button.dataset.view);
-  });
-  activate(new URLSearchParams(location.search).get("view") || location.hash.slice(1) || "overview");
-}
-
-function bindForms() {
-  $("#agent-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = formData(event.currentTarget);
-    try {
-      await api("/api/agents", { method: "POST", body: {
-        id: data.id,
-        role: data.role,
-        description: data.description,
-        capabilities: data.capabilities ? data.capabilities.split(",").map((x) => x.trim()).filter(Boolean) : [],
-      }});
-      event.currentTarget.reset();
-      showNotice(`Registered agent ${data.id}`);
-      await Promise.all([refreshAgents(), refreshOverview()]);
-    } catch (error) { showNotice(error.message, true); }
-  });
-
-  $("#process-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = formData(event.currentTarget);
-    try {
-      const result = await api("/api/processes", { method: "POST", body: {
-        kind: data.kind,
-        agent: data.agent || undefined,
-        payload: data.payload,
-      }});
-      event.currentTarget.reset();
-      showNotice(`Queued process ${result.process.id}`);
-      await refreshProcesses();
-      setTimeout(refreshProcesses, 250);
-    } catch (error) { showNotice(error.message, true); }
-  });
-
-  $("#workflow-process-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = formData(event.currentTarget);
-    try {
-      const result = await api("/api/processes", { method: "POST", body: {
-        kind: "workflow.run",
-        agent: "kernel",
-        payload: { workflow: data.workflow, input: parseInput(data.input) },
-      }});
-      showNotice(`Queued workflow process ${result.process.id}`);
-      await refreshProcesses();
-      setTimeout(refreshProcesses, 250);
-    } catch (error) { showNotice(error.message, true); }
-  });
-
-  $("#add-step").addEventListener("click", () => {
-    const value = $("#component-picker").value;
-    if (!value) return;
-    state.chain.push(value);
-    renderChain();
-  });
-
-  $("#workflow-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = formData(event.currentTarget);
-    try {
-      const result = await api("/api/workflows", { method: "POST", body: {
-        name: data.name,
-        chain: [...state.chain],
-        sampleInput: parseInput(data.sampleInput),
-      }});
-      state.chain = [];
-      event.currentTarget.reset();
-      showNotice(`Workflow ${result.workflow.name} verified and persisted`);
-      await refreshComposer();
-    } catch (error) { showNotice(error.message, true); }
-  });
-
-  $("#workflow-run-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = formData(event.currentTarget);
-    try {
-      const result = await api("/api/workflows/run", { method: "POST", body: { workflow: data.workflow, input: parseInput(data.input) }});
-      showNotice(`Workflow output: ${JSON.stringify(result.run.output)}\n${JSON.stringify(result.run.trace, null, 2)}`);
-      await refreshAudit();
-    } catch (error) { showNotice(error.message, true); }
-  });
-
-  $("#transmute-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const data = formData(form);
-    const targets = $$("#transmute-form input[name='target']:checked").map((x) => x.value);
-    try {
-      const result = await api("/api/transmuter/transmute", { method: "POST", body: { source: data.source, targets }});
-      state.transmutation = result.transmutation;
-      renderVerification();
-      renderForms();
-      showNotice("Transmutation completed. Inspect the verification labels before trusting emitted forms.");
-    } catch (error) { showNotice(error.message, true); }
-  });
-
-  $("#artifact-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = formData(event.currentTarget);
-    try {
-      const manifest = JSON.parse(data.manifest);
-      const result = await api("/api/registry", { method: "POST", body: { kind: data.kind, name: data.name, version: data.version, manifest }});
-      event.currentTarget.reset();
-      event.currentTarget.elements.version.value = "1.0.0";
-      showNotice(`Registered ${result.artifact.id}`);
-      await Promise.all([refreshRegistry(), refreshOverview()]);
-    } catch (error) { showNotice(error.message, true); }
-  });
-
-  $("#memory-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = formData(event.currentTarget);
-    try {
-      const metadata = data.metadata?.trim() ? JSON.parse(data.metadata) : {};
-      await api("/api/memory", { method: "POST", body: {
-        agent: data.agent || undefined,
-        kind: data.kind || undefined,
-        content: data.content,
-        metadata,
-      }});
-      event.currentTarget.reset();
-      showNotice("Memory written and receipted.");
-      await Promise.all([refreshMemory(), refreshAudit(), refreshOverview()]);
-    } catch (error) { showNotice(error.message, true); }
-  });
-}
-
-function bindControls() {
-  $("#refresh").addEventListener("click", async () => {
-    try {
-      await refreshAll();
-      showNotice("Operator state refreshed.");
-    } catch (error) { showNotice(error.message, true); }
-  });
-  $("#verify-ledger").addEventListener("click", async () => {
-    try {
-      const result = await api("/api/ledger/verify");
-      showNotice(`Ledger verification: ${result.verification.ok ? "PASS" : "FAIL"}\n${JSON.stringify(result.verification, null, 2)}`, !result.verification.ok);
-      await refreshAudit();
-    } catch (error) { showNotice(error.message, true); }
-  });
-  $("#process-refresh").addEventListener("click", () => refreshProcesses().catch((error) => showNotice(error.message, true)));
-  $("#process-filter").addEventListener("change", () => refreshProcesses().catch((error) => showNotice(error.message, true)));
-  $("#memory-search").addEventListener("click", () => refreshMemory().catch((error) => showNotice(error.message, true)));
-  $("#memory-query").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      refreshMemory().catch((error) => showNotice(error.message, true));
-    }
-  });
-  $("#ledger-filter").addEventListener("click", () => refreshAudit().catch((error) => showNotice(error.message, true)));
-}
-
-async function boot() {
-  bindNavigation();
-  bindForms();
-  bindControls();
+$("#settings-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  let parsed;
   try {
-    await refreshAll();
-    setConnection(true, "connected to local OS");
+    parsed = JSON.parse($("#settings-json").value || "{}");
   } catch (error) {
-    setConnection(false, "OS API unreachable");
-    showNotice(error.message, true);
+    notice(`The settings are not valid JSON: ${error.message}`, true);
+    $("#settings-json").focus();
+    return;
   }
-  setInterval(() => {
-    refreshOverview().catch(() => setConnection(false, "OS API unreachable"));
-    refreshProcesses().catch(() => {});
-  }, 5000);
-}
+  attempt(async () => {
+    const { settings } = await api("/api/settings", { method: "PUT", body: { settings: parsed } });
+    $("#settings-json").value = JSON.stringify(settings, null, 2);
+    notice("Settings saved.");
+  });
+});
 
-boot();
+// ------------------------------------------------------------------ start
+
+$("#logout").addEventListener("click", () => attempt(async () => {
+  await api("/api/logout", { method: "POST", body: {} });
+  location.href = "/launch";
+}));
+
+show(location.hash.slice(1) || "chat", { focus: false });
+connectEvents();
+refreshApprovalCount();

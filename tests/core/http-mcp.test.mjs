@@ -7,7 +7,12 @@ import { spawn } from "node:child_process";
 
 process.env.AGENTIC_OS_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "agentic-os-http-test-"));
 
-const { createServer } = await import("../../server/core-api.mjs");
+// The HTTP side is server/app.mjs (server/core-api.mjs was absorbed into it):
+// the owner signs in with a launch link, and the core's tools are reached as
+// the owner through POST /api/tools/:name.
+const { createServer } = await import("../../server/app.mjs");
+const { createMinimalRuntime } = await import("../../server/minimal-runtime.mjs");
+const { bootKernel } = await import("../../core/boot.mjs");
 
 async function listen(server) {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -15,55 +20,63 @@ async function listen(server) {
 }
 
 test("HTTP API exposes boot, agents, processes, workflows, transmuter, and ledger verification", async () => {
-  const server = createServer();
+  bootKernel();
+  const server = createServer({ runtime: createMinimalRuntime() });
   const port = await listen(server);
+  const base = `http://127.0.0.1:${port}`;
+  const launch = await fetch(base + server.auth.launchUrl(), { redirect: "manual" });
+  assert.equal(launch.status, 302);
+  const cookie = launch.headers.get("set-cookie").split(";")[0];
   const get = async (path) => {
-    const response = await fetch(`http://127.0.0.1:${port}${path}`);
+    const response = await fetch(base + path, { headers: { cookie } });
     return { status: response.status, body: await response.json() };
   };
   const post = async (path, body, headers = {}) => {
-    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+    const response = await fetch(base + path, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-agentic-os": "1", ...headers },
+      headers: { "content-type": "application/json", cookie, origin: base, ...headers },
       body: JSON.stringify(body),
     });
     return { status: response.status, body: await response.json() };
   };
+  // a core tool, called as the owner
+  const tool = async (name, input) => post(`/api/tools/${name}`, { input });
 
-  const index = await fetch(`http://127.0.0.1:${port}/`);
+  const index = await fetch(`${base}/`, { headers: { cookie } });
   assert.equal(index.status, 200);
   assert.match(index.headers.get("content-type") || "", /text\/html/);
-  assert.match(await index.text(), /Agentic OS Operator/);
-  const css = await fetch(`http://127.0.0.1:${port}/styles.css`);
+  assert.match(await index.text(), /Omni Fraymus OS/);
+  const css = await fetch(`${base}/styles.css`, { headers: { cookie } });
   assert.equal(css.status, 200);
-  const traversal = await fetch(`http://127.0.0.1:${port}/../package.json`);
+  const traversal = await fetch(`${base}/../package.json`, { headers: { cookie } });
   assert.ok([403, 404].includes(traversal.status));
 
-  assert.equal((await get("/api/boot")).status, 200);
+  assert.equal((await tool("os_boot", {})).status, 200);
   assert.equal((await get("/api/agents")).body.agents.length, 10);
-  const forbidden = await fetch(`http://127.0.0.1:${port}/api/processes`, {
+  // a mutation without the page's own Origin is refused
+  const forbidden = await fetch(`${base}/api/tools/process_submit`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ kind: "custom", payload: "x" }),
+    headers: { "content-type": "application/json", cookie },
+    body: JSON.stringify({ input: { kind: "custom", payload: "x" } }),
   });
   assert.equal(forbidden.status, 403);
 
-  const submitted = await post("/api/processes", { kind: "support-diagnosis", payload: "check boot" });
-  assert.equal(submitted.status, 202);
-  assert.equal(submitted.body.process.status, "queued");
+  const submitted = await tool("process_submit", { kind: "support-diagnosis", payload: "check boot" });
+  assert.equal(submitted.status, 200);
+  assert.equal(submitted.body.result.status, "queued");
   await new Promise((resolve) => setTimeout(resolve, 120));
-  const processRow = await get(`/api/processes/${submitted.body.process.id}`);
-  assert.equal(processRow.body.process.status, "completed");
+  const processRow = await tool("process_list", { id: submitted.body.result.id });
+  assert.equal(processRow.body.result.status, "completed");
 
-  const workflow = await post("/api/workflows", { name: "http-shout", chain: ["text.trim", "text.uppercase"], sampleInput: " hello " });
-  assert.equal(workflow.status, 201);
-  const run = await post("/api/workflows/run", { workflow: "http-shout", input: " ok " });
-  assert.equal(run.body.run.output, "OK");
+  const workflow = await tool("workflow_register", { name: "http-shout", chain: ["text.trim", "text.uppercase"], sampleInput: " hello " });
+  assert.equal(workflow.status, 200);
+  const run = await tool("workflow_run", { workflow: "http-shout", input: " ok " });
+  assert.equal(run.body.result.output, "OK");
 
-  const transmutation = await post("/api/transmuter/transmute", { source: "let x = 2\nx + 3", targets: ["eval", "js"] });
-  assert.equal(transmutation.body.transmutation.verification.js.pass, true);
+  const transmutation = await tool("transmuter_transmute", { source: "let x = 2\nx + 3", targets: ["eval", "js"] });
+  assert.equal(transmutation.body.result.verification.js.pass, true);
   assert.equal((await get("/api/ledger/verify")).body.verification.ok, true);
-  server.close();
+  await server.shutdown();
 });
 
 test("MCP stdio gateway initializes, lists typed tools, calls tools, and reports validation failures", async (t) => {

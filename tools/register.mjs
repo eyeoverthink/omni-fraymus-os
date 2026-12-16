@@ -189,11 +189,16 @@ export function registerOmniTools() {
     name: "knowledge_ingest",
     description: "Add a document to the knowledge base (text, Markdown or HTML).",
     effect: "write",
-    inputSchema: t.object({ title: t.string({ min: 1, max: 300 }), text: t.string({ min: 1, max: 2_000_000 }), format: t.optional(t.enum(["text", "markdown", "html"])), source: t.optional(t.string({ max: 1000 })) }),
-    execute: async ({ title, text, format, source }) => {
+    // either text with a title, or a file path (.txt, .md, .html); a path is
+    // judged by the gate's path rules like any other file argument
+    inputSchema: t.object({ title: t.optional(t.string({ min: 1, max: 300 })), text: t.optional(t.string({ min: 1, max: 2_000_000 })), path: t.optional(t.string({ min: 1, max: 1000 })), format: t.optional(t.enum(["text", "markdown", "html"])), source: t.optional(t.string({ max: 1000 })) }),
+    execute: async ({ title, text, path: file, format, source }) => {
+      if (Boolean(text) === Boolean(file)) return { ok: false, status: "invalid", message: "give either text (with a title) or a path, not both" };
+      if (text && !title) return { ok: false, status: "invalid", message: "text needs a title" };
       const k = await boundKnowledge();
       if (!k) return unavailable("the knowledge base", "knowledge.embedder");
       if (k.mismatch) return embedderChanged(k.mismatch);
+      if (file) return { ok: true, ...(await k.ingestor.ingestFile(file, { title, format })) };
       return { ok: true, ...(await k.ingestor.ingestText({ title, text, format: format ?? "text", source })) };
     },
   });

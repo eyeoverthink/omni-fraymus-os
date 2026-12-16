@@ -1,0 +1,83 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { freshHome, fakeRuntime, start, login, client } from "./helpers.mjs";
+
+process.env.OMNI_HOME = freshHome("ui");
+const uiRoot = path.resolve(import.meta.dirname, "../../ui");
+const html = fs.readFileSync(path.join(uiRoot, "index.html"), "utf8");
+
+/** Local files referenced by src= and href= (not in-page anchors or other sites). */
+function references(text) {
+  const out = new Set();
+  for (const match of text.matchAll(/\b(?:src|href)\s*=\s*"([^"]+)"/g)) {
+    const ref = match[1];
+    if (ref.startsWith("#") || /^[a-z]+:/i.test(ref) || ref.startsWith("//")) continue;
+    out.add(ref.split(/[?#]/)[0]);
+  }
+  return [...out];
+}
+
+test("every file index.html references exists", () => {
+  const refs = references(html);
+  assert.ok(refs.includes("/app.js") && refs.includes("/styles.css"), refs.join(", "));
+  for (const ref of refs) assert.ok(fs.existsSync(path.join(uiRoot, ref.replace(/^\//, ""))), `missing ${ref}`);
+  // and every module app.js imports
+  const js = fs.readFileSync(path.join(uiRoot, "app.js"), "utf8");
+  for (const match of js.matchAll(/\bimport\s+(?:[^"']+\s+from\s+)?["']([^"']+)["']/g)) {
+    assert.ok(fs.existsSync(path.resolve(uiRoot, match[1].replace(/^\//, ""))), `missing import ${match[1]}`);
+  }
+});
+
+test("the page has no inline script, inline style, inline handlers or outside resources", () => {
+  for (const script of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)) {
+    assert.match(script[1], /\bsrc="/, "a script without src");
+    assert.equal(script[2].trim(), "", "inline script body");
+  }
+  assert.doesNotMatch(html, /\sstyle\s*=/i);
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i);
+  assert.doesNotMatch(html, /<style\b/i);
+  const css = fs.readFileSync(path.join(uiRoot, "styles.css"), "utf8");
+  const js = fs.readFileSync(path.join(uiRoot, "app.js"), "utf8");
+  for (const text of [html, css, js]) assert.doesNotMatch(text, /https?:\/\/(?!localhost)[a-z]/i, "no CDN, font or outside URL");
+  assert.doesNotMatch(js, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function/);
+  assert.match(css, /prefers-color-scheme:\s*dark/);
+  assert.match(css, /:focus-visible/);
+});
+
+test("the screens and their controls are labelled", () => {
+  for (const screen of ["chat", "approvals", "inbox", "library", "knowledge", "agents", "record", "settings"]) {
+    assert.match(html, new RegExp(`id="screen-${screen}"`), screen);
+    assert.match(html, new RegExp(`href="#${screen}"`), `${screen} tab`);
+  }
+  // every input, select and textarea has a <label for>
+  for (const control of html.matchAll(/<(input|select|textarea)\b[^>]*\bid="([^"]+)"/g)) {
+    assert.match(html, new RegExp(`<label[^>]*for="${control[2]}"`), `no label for #${control[2]}`);
+  }
+  assert.match(html, /name="viewport" content="width=device-width, initial-scale=1"/);
+});
+
+test("the server serves the UI to the owner with the right types", async () => {
+  const { createServer } = await import("../../server/app.mjs");
+  const { server, base } = await start(createServer, { runtime: fakeRuntime() });
+  try {
+    const owner = client(base, await login(server, base));
+    const index = await owner.get("/");
+    assert.equal(index.status, 200);
+    assert.match(index.headers.get("content-type"), /text\/html/);
+    assert.match(index.text, /Omni Fraymus OS/);
+    const types = { ".js": /text\/javascript/, ".css": /text\/css/ };
+    for (const ref of references(html)) {
+      const res = await owner.get(ref);
+      assert.equal(res.status, 200, ref);
+      const expected = types[path.extname(ref)];
+      if (expected) assert.match(res.headers.get("content-type"), expected, ref);
+    }
+    const traversal = await owner.get("/..%2Fpackage.json");
+    assert.ok([403, 404].includes(traversal.status));
+    assert.equal((await owner.get("/missing.js")).status, 404);
+  } finally {
+    await server.shutdown();
+  }
+});
