@@ -87,3 +87,32 @@ test("an agent's call to these tools passes the gate: reads run, external and wr
     await assert.rejects(callTool(name, args, { actor: "researcher" }), (e) => e.code === "tool/approval-required", name);
   await assert.rejects(callTool("run_shell", { command: "rm -rf /" }, { actor: "researcher" }), (e) => e.code === "tool/refused");
 });
+
+test("a changed embedding model is refused until the owner resets or confirms, on the live store", async () => {
+  const { knowledgeEmbedderAction } = await import("../../tools/register.mjs");
+  const a = await startFakeEmbedServer({ dims: 64, seed: "A" });
+  const b = await startFakeEmbedServer({ dims: 64, seed: "B" });
+  const base = { retrieval: { scoreThreshold: 0.2, minFinalScore: 0.2 } };
+  try {
+    kvSet("omni.settings", { knowledge: { embedder: { kind: "ollama", baseUrl: a.url, model: "embed-a" }, ...base } });
+    assert.equal((await callTool("knowledge_ingest", { title: "t", text: "the river ferry leaves at nine" }, op)).result.ok, true);
+    kvSet("omni.settings", { knowledge: { embedder: { kind: "ollama", baseUrl: b.url, model: "embed-b" }, ...base } });
+    assert.equal((await callTool("query_knowledge", { query: "ferry" }, op)).result.status, "embedder_changed");
+    const reset = await knowledgeEmbedderAction("reset");
+    assert.equal(reset.ok, true);
+    assert.equal(reset.restartNeeded, false);
+    assert.equal((await callTool("knowledge_ingest", { title: "t2", text: "the mountain bus leaves at ten" }, op)).result.ok, true, "works at once, no restart");
+  } finally { await a.close(); await b.close(); }
+});
+
+test("documents with credentials, and credential files, never enter the shared knowledge base", async () => {
+  const embed = await startFakeEmbedServer({ dims: 64 });
+  try {
+    kvSet("omni.settings", { knowledge: { embedder: { kind: "ollama", baseUrl: embed.url, model: "fake" } } });
+    const r = await callTool("knowledge_ingest", { title: "keys", text: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----" }, op);
+    assert.equal(r.result.status, "refused");
+    const { home } = await import("../../core/store.mjs");
+    const own = await callTool("knowledge_ingest", { path: path.join(home, "identity.json") }, op);
+    assert.equal(own.result.status, "refused", "even the owner cannot add the node's key file");
+  } finally { await embed.close(); }
+});

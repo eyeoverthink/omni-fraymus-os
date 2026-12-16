@@ -20,7 +20,7 @@
 // in the record): level 0 may use plan or ask; level 1 adds smart; level 2 adds
 // auto. A requested mode above the cap is lowered, and the result says so.
 
-import { classifyShell } from "./shell.mjs";
+import { classifyShell, tokenize } from "./shell.mjs";
 import { classifyPath } from "./paths.mjs";
 
 export const MODES = ["plan", "ask", "smart", "auto"];
@@ -44,21 +44,23 @@ export function effectiveMode(requested, certLevel = 0) {
 }
 
 /**
- * The key an "always allow" grant is stored under. Only narrow, exact keys:
- * a tool name; for shell, the program and its first subcommand; for fetches,
- * the host. Compound or unparsed commands get no key, so they can never be
- * granted wholesale.
+ * The key an "always allow" grant is stored under. Only exact keys: a tool
+ * name; for shell, the exact command (its words, single-spaced, so spacing
+ * does not matter but every flag and argument does); for fetches, the host.
+ * A compound, redirected or substituted command gets no key, and neither do
+ * shells, interpreters and deletes, so none of them can be granted at all.
  */
 export function grantKey(call) {
   if (call.tool === "run_shell") {
-    // compound, redirected or substituted commands get no key
-    if (/[\r\n]/.test(call.args?.command ?? "")) return null;
-    const words = String(call.args?.command ?? "").trim().split(/\s+/);
-    if (/[;&|<>$`(){}]/.test(call.args?.command ?? "")) return null;
-    const prog = words[0]?.split("/").pop();
-    if (!prog || ["sh", "bash", "zsh", "python", "python3", "node", "perl", "ruby", "rm", "sudo", "su", "eval"].includes(prog)) return null;
-    const sub = words[1] && !words[1].startsWith("-") ? ` ${words[1]}` : "";
-    return `shell:${prog}${sub}`;
+    const command = String(call.args?.command ?? "");
+    if (/[\r\n;&|<>$`(){}\\]/.test(command)) return null;
+    const { tokens, complex } = tokenize(command);
+    if (complex || !tokens.length || tokens.some((t) => t.type !== "word")) return null;
+    const words = tokens.map((t) => t.value);
+    const prog = words[0].split("/").pop();
+    if (["sh", "bash", "zsh", "dash", "fish", "pwsh", "powershell", "cmd", "python", "python3", "node", "perl", "ruby", "php", "rm", "rmdir", "sudo", "su", "doas", "eval", "exec", "xargs", "env", "busybox", "command"].includes(prog)) return null;
+    // quoting is kept apart from spacing: each word is JSON-quoted
+    return `shell:${words.map((w) => (/^[A-Za-z0-9_./:=@%+,-]+$/.test(w) ? w : JSON.stringify(w))).join(" ")}`;
   }
   if (call.args?.url) {
     try { return `host:${new URL(call.args.url).hostname}`; } catch { return null; }
@@ -94,7 +96,8 @@ export function decide(call, context = {}) {
   }
   for (const [key, value] of Object.entries(call.args ?? {})) {
     if (!/path|file|dir|target|dest|output/i.test(key) || typeof value !== "string") continue;
-    const p = classifyPath(value, context.workspace, { write: effect !== "read" });
+    // a tool may declare that its path arguments are only read (knowledge_ingest reads a file)
+    const p = classifyPath(value, context.workspace, { write: effect !== "read" && call.pathsAre !== "read", remove: call.pathsAre === "deleted", home: context.home });
     if (p.decision === "refuse") return out("refuse", `refused: ${p.reason}`);
     if (p.floor && !floor) { floor = p.floor; floorReason = p.reason; }
     if (p.decision === "ask") risk = { risky: true, reason: p.reason };

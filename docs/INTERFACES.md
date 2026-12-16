@@ -36,11 +36,11 @@ calling into `library/`, `knowledge/` or `tools/`. Every call goes through the g
 | `library_page` | read | `{ book, path }` |
 | `place_lookup` | read | `{ question }` |
 | `query_knowledge` | read | `{ query, limit? }`: knowledge retrieval with the library fallback |
-| `knowledge_ingest` | write | `{ title, text }` or `{ path }` |
+| `knowledge_ingest` | write (its path is read) | `{ title, text }` or `{ path }` (.txt, .md, .html, judged by the path rules again after links are resolved; secret-looking content refused) |
 | `web_search` | external | `{ query }` |
 | `browse_url` | external | `{ url }` |
-| `run_shell` | write | `{ command, timeoutS? }` |
-| `run_python` | write | `{ code, timeoutS? }` |
+| `run_shell` | write | `{ command }` (30 s limit) |
+| `run_python` | write | `{ code }` (20 s limit) |
 | `render_video` | write | Fraymus' shot list |
 | `mcp__<server>__<tool>` | read when declared read-only, otherwise external | the server's schema |
 

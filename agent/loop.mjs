@@ -128,9 +128,15 @@ export async function runLoop(o) {
   const aborted = () => o.signal?.aborted;
   const snapshot = () => ({ messages: state.messages, rounds: state.rounds, calls: state.calls, seen: [...state.seen] });
 
+  const offeredNames = new Set((o.tools ?? []).map((t) => t.name));
   async function runOne(call, { approvalId } = {}) {
     const name = String(call.name ?? "");
     const args = call.args && typeof call.args === "object" && !Array.isArray(call.args) ? call.args : {};
+    // only the tools this job offered may be called, whatever the model writes
+    if (!offeredNames.has(name)) {
+      emit({ type: "tool", phase: "result", name, ok: false, summary: "not a tool offered to this job; not run" });
+      return { content: `Not run: ${name} is not one of the tools available to you.` };
+    }
     if (!approvalId) {
       const key = callKey(name, args);
       if (state.seen.has(key)) {

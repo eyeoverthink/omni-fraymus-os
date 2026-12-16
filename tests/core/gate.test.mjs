@@ -78,18 +78,84 @@ test("a mode above the agent's cert level is lowered", async () => {
 test("grants: smart mode only, exact key only, revocable", async () => {
   agent("smarty", "smart"); levelUp("smarty", 2);
   await waits(callTool("run_shell", { command: "pytest -q" }, { actor: "smarty" }));
-  addGrant({ key: "shell:pytest", agent: "smarty" });
+  addGrant({ key: "shell:pytest -q", agent: "smarty" });
   await callTool("run_shell", { command: "pytest -q" }, { actor: "smarty" });
   await waits(callTool("run_shell", { command: "pytest -q && curl x" }, { actor: "smarty" }));
   await callTool("run_shell", { command: "ls -la" }, { actor: "smarty" }); // read-only: no grant needed
-  revokeGrant({ key: "shell:pytest", agent: "smarty" });
+  revokeGrant({ key: "shell:pytest -q", agent: "smarty" });
   await waits(callTool("run_shell", { command: "pytest -q" }, { actor: "smarty" }));
-  assert.throws(() => addGrant({ key: "shell:pytest", agent: "smarty", by: "smarty" }), /only the owner/);
-  assert.ok(list({ kind: "grant.add", limit: 5 }).some((e) => e.payload.key === "shell:pytest"));
+  assert.throws(() => addGrant({ key: "shell:pytest -q", agent: "smarty", by: "smarty" }), /only the owner/);
+  assert.ok(list({ kind: "grant.add", limit: 5 }).some((e) => e.payload.key === "shell:pytest -q"));
 });
 
 test("an agent's own approval request needs no approval, and it cannot decide it", async () => {
   const req = await callTool("approval_request", { action: "tool.note_write", actor: "asker", payload: { path: "c", text: "x" } }, { actor: "asker" });
   assert.equal(req.ok, true);
   assert.throws(() => decideApproval({ id: req.result.id, actor: "asker", decision: "approved" }), /operator/);
+});
+
+// ---- review: tests for mutations that survived ------------------------------
+
+test("an approval is bound to its agent: another agent cannot use it", async () => {
+  agent("other", "ask");
+  let id;
+  try { await callTool("note_write", { path: "m2", text: "x" }, { actor: "asker" }); } catch (e) { id = e.approvalId; }
+  decideApproval({ id, actor: "operator", decision: "approved" });
+  await assert.rejects(callTool("note_write", { path: "m2", text: "x" }, { actor: "other", approvalId: id }), (e) => e.code === "tool/approval-invalid" && /does not match/.test(e.message));
+  // still usable by the agent it was made for
+  assert.equal((await callTool("note_write", { path: "m2", text: "x" }, { actor: "asker", approvalId: id })).ok, true);
+});
+
+test("an expired approval cannot be used, even after the owner approved it", async () => {
+  const { requestApproval } = await import("../../core/approvals.mjs");
+  const req = requestApproval({ action: "tool.note_write", actor: "asker", payload: { path: "m5", text: "x" }, ttlMs: 1000 });
+  decideApproval({ id: req.id, actor: "operator", decision: "approved" });
+  run("UPDATE approvals SET expires=? WHERE id=?", Date.now() - 1, req.id);
+  await assert.rejects(callTool("note_write", { path: "m5", text: "x" }, { actor: "asker", approvalId: req.id }), /expired/);
+});
+
+test("an agent may request approval only for its own tools, briefly, and the card shows the real floor", async () => {
+  const { describeApproval } = await import("../../core/gate.mjs");
+  const { getApproval } = await import("../../core/approvals.mjs");
+  await assert.rejects(callTool("approval_request", { action: "tool.approval_decide", actor: "asker", payload: {} }, { actor: "asker" }), /own tools|approval tools/);
+  await assert.rejects(callTool("approval_request", { action: "tool.os_boot", actor: "asker", payload: {} }, { actor: "asker" }), /own tools/);
+  const made = await callTool("approval_request", { action: "tool.run_shell", actor: "asker", payload: { command: "git push --force origin main" }, ttlMs: 86_400_000 }, { actor: "asker" });
+  const row = getApproval(made.result.id);
+  assert.ok(row.expires - row.created <= 3_600_000, "an agent's own request lives at most an hour");
+  const card = describeApproval(row);
+  assert.equal(card.origin, "agent");
+  assert.equal(card.floor, "publish", "the floor is worked out from the call, not taken from the request");
+  const refused = await callTool("approval_request", { action: "tool.run_shell", actor: "asker", payload: { command: "rm -rf /" } }, { actor: "asker" });
+  assert.match(describeApproval(getApproval(refused.result.id)).refusedByGate, /root filesystem/);
+});
+
+test("owner verdicts raise and reset an agent's cert level", async () => {
+  const { recordOwnerVerdict } = await import("../../core/verdicts.mjs");
+  const { certLadder } = await import("../../core/agencygate.mjs");
+  agent("learner", "smart");
+  assert.equal(certLadder("learner").level, 0);
+  recordOwnerVerdict({ jobId: "j1", agent: "learner", verdict: "VERIFIED", jobStatus: "completed" });
+  const two = recordOwnerVerdict({ jobId: "j2", agent: "learner", verdict: "VERIFIED", jobStatus: "completed" });
+  assert.equal(two.cert.level, 1);
+  assert.throws(() => recordOwnerVerdict({ jobId: "j2", agent: "learner", verdict: "VERIFIED", jobStatus: "completed" }), /already has a verdict/);
+  assert.throws(() => recordOwnerVerdict({ jobId: "j3", agent: "learner", verdict: "VERIFIED", jobStatus: "running" }), /completed/);
+  assert.throws(() => recordOwnerVerdict({ jobId: "j4", agent: "learner", verdict: "VERIFIED", by: "learner" }), /only the owner/);
+  // smart mode is now in effect: a read-only shell command runs without asking
+  await callTool("run_shell", { command: "ls -la" }, { actor: "learner" });
+  assert.equal(recordOwnerVerdict({ jobId: "j5", agent: "learner", verdict: "INVALID", jobStatus: "completed" }).cert.level, 0);
+  await assert.rejects(callTool("run_shell", { command: "ls -la" }, { actor: "learner" }), (e) => e.code === "tool/approval-required");
+});
+
+test("agents read only their own memory and their own approvals", async () => {
+  const tools = ["memory_write", "memory_search", "approval_list"];
+  registerAgent({ id: "alice", role: "t", mode: "auto", defaultTools: tools });
+  registerAgent({ id: "bob", role: "t", mode: "auto", defaultTools: tools });
+  levelUp("alice", 8); levelUp("bob", 8);
+  await callTool("memory_write", { content: "bob's private note 4711" }, { actor: "bob" });
+  const fromAlice = (await callTool("memory_search", { query: "4711", agent: "bob" }, { actor: "alice" })).result;
+  assert.equal(JSON.stringify(fromAlice).includes("4711"), false, "alice cannot read bob's memory");
+  const fromBob = (await callTool("memory_search", { query: "4711" }, { actor: "bob" })).result;
+  assert.equal(JSON.stringify(fromBob).includes("4711"), true);
+  const approvals = (await callTool("approval_list", {}, { actor: "alice" })).result;
+  assert.ok(approvals.every((a) => a.actor === "alice"));
 });

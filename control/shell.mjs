@@ -18,27 +18,37 @@ const OPERATORS = new Set([";", "&&", "||", "|", "&"]);
 // (sed -i, sort -o, find -delete); those are checked by JUDGES below.
 const READ_ONLY = new Set([
   "cat", "head", "tail", "wc", "ls", "pwd", "echo", "printf", "date", "whoami", "id", "uname",
-  "grep", "egrep", "fgrep", "rg", "find", "sort", "uniq", "cut", "tr", "sed", "awk", "nl", "tac",
+  "grep", "egrep", "fgrep", "rg", "find", "sort", "uniq", "cut", "tr", "nl", "tac",
   "diff", "cmp", "file", "stat", "du", "df", "basename", "dirname", "realpath", "readlink",
   "sha256sum", "sha1sum", "md5sum", "b2sum", "base64", "xxd", "od", "hexdump", "strings",
   "jq", "yq", "column", "fold", "fmt", "paste", "join", "comm", "expand", "unexpand", "rev",
   "true", "false", "test", "[", "seq", "env", "printenv", "which", "type", "tree",
-  "ffprobe", "identify", "python3 --version", "node --version",
+  "ffprobe", "identify",
 ]);
+// sed and awk are not here: their scripts can write files (w, print >) and run
+// commands (e, system(), print | cmd) in more ways than a check can follow.
 
 // Wrappers whose inner command is what runs.
-const WRAPPERS = new Set(["timeout", "nice", "nohup", "time", "stdbuf", "env"]);
+const WRAPPERS = new Set(["timeout", "nice", "nohup", "time", "stdbuf", "env", "command", "exec", "builtin", "busybox", "ionice", "chrt", "taskset", "setsid", "unbuffer", "doas", "sudo"]);
 
-// Argument judges: return a reason string when the call writes or reaches out.
+// Argument judges: return a reason string when the call writes, runs another
+// program, or reaches out. A judge sees every argument, so combined short
+// flags (sort -ro FILE, sort -oFILE) are caught too.
+const operands = (args) => args.filter((a) => !a.startsWith("-"));
+const shortFlags = (args) => args.filter((a) => /^-[^-]/.test(a)).join("");
 const JUDGES = {
-  sed: (args) => args.some((a) => a === "-i" || a.startsWith("-i") || a === "--in-place" || a.startsWith("--in-place"))
-    ? "sed -i edits files in place" : (args.some((a) => /(^|;)\s*[wWe]\b|\/w\s/.test(a)) ? "sed script writes a file or runs a command" : null),
-  sort: (args) => args.some((a) => a === "-o" || a.startsWith("--output")) ? "sort -o writes a file" : null,
-  find: (args) => args.find((a) => ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"].includes(a))
+  sort: (args) => args.some((a) => a.startsWith("--output") || a.startsWith("--compress-program") || a.startsWith("--files0-from")) || /o/.test(shortFlags(args).replace(/-/g, ""))
+    ? "sort can write a file or run a program" : null,
+  uniq: (args) => operands(args).length > 1 ? "uniq writes its second file argument" : null,
+  xxd: (args) => operands(args).length > 1 || args.some((a) => a === "-r" || /^-[a-z]*r/.test(a)) ? "xxd writes a file" : null,
+  find: (args) => args.find((a) => /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/.test(a))
     ? "find with an action that writes or runs commands" : null,
-  awk: (args) => args.some((a) => /system\s*\(|\|\s*"|>\s*"|print[^;]*>|getline/.test(a)) ? "awk program runs commands or writes files" : null,
-  tree: (args) => args.some((a) => a === "-o") ? "tree -o writes a file" : null,
-  env: (args) => args.length ? null : null,
+  file: (args) => args.some((a) => a === "-C" || a === "--compile" || /^-[a-zA-Z]*C/.test(a)) ? "file -C writes a compiled magic file" : null,
+  rg: (args) => args.some((a) => a.startsWith("--pre")) ? "rg --pre runs a program on each file" : null,
+  yq: (args) => args.some((a) => a === "-i" || a.startsWith("--inplace") || /^-[a-zA-Z]*i/.test(a)) ? "yq -i edits files in place" : null,
+  tree: (args) => args.some((a) => a === "-o" || /^-[a-zA-Z]*o/.test(a)) ? "tree -o writes a file" : null,
+  date: (args) => args.some((a) => a === "-s" || a.startsWith("--set") || /^-[a-zA-Z]*s/.test(a)) ? "date -s sets the clock" : null,
+  jq: (args) => args.some((a) => a.startsWith("--rawfile") || a.startsWith("--slurpfile")) ? null : null,
 };
 
 // ---- tokenizer -------------------------------------------------------------
@@ -129,7 +139,9 @@ export function simpleCommands(tokens) {
 
 // ---- hardline floor --------------------------------------------------------
 
-const SYSTEM_DIRS = ["/", "/home", "/root", "/etc", "/usr", "/var", "/bin", "/sbin", "/boot", "/lib", "/lib64", "/opt", "/srv", "/sys", "/proc", "/dev"];
+const SYSTEM_DIRS = ["/", "/home", "/root", "/etc", "/usr", "/var", "/bin", "/sbin", "/boot", "/lib", "/lib64", "/opt", "/srv", "/sys", "/proc", "/dev", "/mnt", "/media", "/snap", "/run"];
+const BLOCK_DEVICE = /^\/dev\/(sd|nvme|hd|mmcblk|vd|xvd|dm-|md|loop|disk|mapper\/|zram|sr|nbd)/;
+const GLOB = /[*?[]/;
 
 function normalisePath(p) {
   let s = p.replace(/\/+/g, "/");
@@ -142,38 +154,79 @@ function normalisePath(p) {
   return (s.startsWith("/") ? "/" : "") + parts.join("/");
 }
 
-function isDangerousDeleteTarget(arg) {
-  if (arg === "~" || arg === "~/" || arg === "~/*" || arg.startsWith("$HOME")) return "the home directory";
-  if (/^[a-zA-Z]:[\\/]?\**$/.test(arg)) return "a drive root";
-  if (!arg.startsWith("/")) return null;
-  const bare = arg.replace(/\/\*$/, "").replace(/\*$/, "");
+// What a recursive delete would reach, if it reaches somewhere that must never
+// be deleted. `cwdIsSystem` is true when an earlier `cd` in the same line went
+// to a system directory, so a relative target there is as bad as an absolute one.
+// Does a relative path climb above the directory it starts in?
+function climbsAbove(rel) {
+  let depth = 0;
+  for (const seg of rel.replace(/\/+/g, "/").split("/")) {
+    if (seg === "" || seg === ".") continue;
+    depth += seg === ".." ? -1 : 1;
+    if (depth < 0) return true;
+  }
+  return false;
+}
+
+// What a recursive delete would reach, if it reaches somewhere that must never
+// be deleted. `cwdIsSystem` is true when an earlier `cd` in the same line went
+// to a system directory or home, so a relative target there is as bad as an
+// absolute one.
+function isDangerousDeleteTarget(arg, cwdIsSystem = false) {
+  if (arg === "~" || arg === "~/" || arg === "~/*" || arg.startsWith("$HOME") || (arg.startsWith("~/") && normalisePath(arg.slice(2)) === "")) return "the home directory";
+  if (/^[a-zA-Z]:([\\/].*)?$/.test(arg) && (normalisePath(("/" + arg.slice(2)).replace(/\\/g, "/").replace(/\*$/, "")) || "/") === "/") return "a drive root";
+  if (!arg.startsWith("/")) {
+    if (cwdIsSystem) return "a system directory (after cd)";
+    if (climbsAbove(arg)) return "a path above the working directory";
+    return null;
+  }
+  // a glob in the first component could match any system directory
+  const first = arg.split("/").filter(Boolean)[0] ?? "";
+  if (GLOB.test(first)) return "a glob over the root filesystem";
+  const bare = arg.replace(/\/\*$/, "").replace(/\*$/, "").replace(/\/+$/, "") || "/";
   const n = normalisePath(bare) || "/";
   if (n === "/") return "the root filesystem";
   if (SYSTEM_DIRS.includes(n)) return `the system directory ${n}`;
   return null;
 }
 
+const DESTROY_DEVICE = new Set(["mkfs", "mke2fs", "mkswap", "mkfs.ext2", "mkfs.ext3", "mkfs.ext4", "mkfs.xfs", "mkfs.btrfs", "mkfs.vfat", "mkntfs", "wipefs", "blkdiscard", "fdisk", "sfdisk", "parted", "cfdisk", "sgdisk", "gdisk"]);
+
 /** Refusals that hold even with approval. Returns a reason or null. */
-export function hardline(cmd) {
-  // what actually runs: past leading VAR=value assignments and wrappers (env, timeout, nice ...)
+export function hardline(cmd, state = {}) {
+  // what actually runs: past leading VAR=value assignments and wrappers (env, timeout, busybox ...)
   let words = cmd.words.slice();
   while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words = words.slice(1);
   words = unwrap(words);
-  if (words[0] === "sudo" || words[0] === "doas") words = unwrap(words.slice(1).filter((w, i, a) => !(i === 0 && w.startsWith("-"))));
   const [prog, ...args] = words;
   if (!prog) return null;
   const name = prog.replace(/\.exe$/i, "").split("/").pop();
-  if (name === "rm") {
-    const recursive = args.some((a) => /^-[a-zA-Z]*[rR]/.test(a) || a === "--recursive");
-    if (recursive) for (const a of args) { if (a.startsWith("-")) continue; const what = isDangerousDeleteTarget(a); if (what) return `recursive delete of ${what}`; }
+  // xargs runs its command with paths read from input: the paths cannot be checked
+  let deleter = null;
+  if (name === "xargs") {
+    let rest = args.slice();
+    while (rest.length && rest[0].startsWith("-")) rest = rest.slice(/^-(I|L|n|P|d|E|s|a)$/.test(rest[0]) ? 2 : 1);
+    const inner = unwrap(rest);
+    if (inner[0]?.split("/").pop() === "rm" && inner.slice(1).some((a) => /^-[a-zA-Z]*[rR]/.test(a) || a === "--recursive")) return "a recursive delete of paths read from input";
+  } else if (name === "rm") deleter = args;
+  if (deleter && deleter.some((a) => /^-[a-zA-Z]*[rR]/.test(a) || a === "--recursive")) {
+    for (const a of deleter) { if (a.startsWith("-")) continue; const what = isDangerousDeleteTarget(a, state.cwdIsSystem); if (what) return `recursive delete of ${what}`; }
   }
-  if (/^mkfs(\.[a-z0-9]+)?$/.test(name)) return "formatting a filesystem";
-  if (name === "dd" && args.some((a) => /^of=\/dev\/(sd|nvme|hd|mmcblk|vd|xvd)/.test(a))) return "dd to a raw block device";
+  if (name === "find" && args.includes("-delete")) {
+    const start = args.find((a) => !a.startsWith("-"));
+    const what = start ? isDangerousDeleteTarget(start, state.cwdIsSystem) : (state.cwdIsSystem ? "a system directory (after cd)" : null);
+    if (what) return `find -delete under ${what}`;
+  }
+  if (DESTROY_DEVICE.has(name) || /^mkfs(\.[a-z0-9]+)?$/.test(name)) return "formatting or repartitioning a disk";
+  if ((name === "dd" && args.some((a) => /^of=/.test(a) && BLOCK_DEVICE.test(a.slice(3)))) || (name === "shred" && args.some((a) => BLOCK_DEVICE.test(a))))
+    return "writing over a raw block device";
   if (name === "kill" && args.some((a) => a === "-1")) return "killing every process";
   if (["shutdown", "reboot", "halt", "poweroff"].includes(name)) return "shutting the system down";
   if ((name === "init" || name === "telinit") && args.some((a) => a === "0" || a === "6")) return "shutting the system down";
   if (name === "systemctl" && args.some((a) => ["poweroff", "reboot", "halt", "kexec"].includes(a))) return "shutting the system down";
-  for (const r of cmd.redirects) if (r.target && /^\/dev\/(sd|nvme|hd|mmcblk|vd|xvd)/.test(r.target)) return "writing to a raw block device";
+  for (const r of cmd.redirects) {
+    if (r.target && (BLOCK_DEVICE.test(r.target) || r.target === "/proc/sysrq-trigger")) return "writing to a raw block device or the kernel's control file";
+  }
   return null;
 }
 
@@ -215,14 +268,32 @@ export function floor(cmd) {
 
 // ---- classification --------------------------------------------------------
 
+const WRAPPER_VALUE_OPTIONS = {
+  nice: new Set(["-n", "--adjustment"]),
+  timeout: new Set(["-s", "--signal", "-k", "--kill-after"]),
+  sudo: new Set(["-u", "--user", "-g", "--group", "-C", "--close-from", "-p", "--prompt", "-h", "--host", "-r", "--role", "-t", "--type", "-D", "--chdir", "-T", "--command-timeout"]),
+  doas: new Set(["-u", "-C"]),
+  env: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]),
+  ionice: new Set(["-c", "--class", "-n", "--classdata", "-p", "--pid"]),
+  taskset: new Set(["-c", "--cpu-list"]),
+  stdbuf: new Set(["-i", "-o", "-e"]),
+  chrt: new Set([]),
+};
+
 function unwrap(words) {
   let w = words.slice();
-  for (let guard = 0; guard < 5 && w.length; guard++) {
-    const name = w[0].split("/").pop();
+  for (let guard = 0; guard < 8 && w.length; guard++) {
+    const name = w[0].split("/").pop().replace(/\.exe$/i, "");
     if (!WRAPPERS.has(name)) break;
     w = w.slice(1);
-    // drop the wrapper's own options and arguments (timeout DURATION, env VAR=x, nice -n N)
-    while (w.length && (w[0].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]) || /^\d+(\.\d+)?[smhd]?$/.test(w[0]))) w = w.slice(1);
+    // drop the wrapper's own options and arguments (timeout DURATION, env VAR=x, nice -n N, sudo -u USER)
+    // the options of each wrapper that take a separate value
+    const valued = WRAPPER_VALUE_OPTIONS[name] ?? new Set();
+    while (w.length && (w[0].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]) || (name === "timeout" && /^\d+(\.\d+)?[smhd]?$/.test(w[0])))) {
+      w = w.slice(valued.has(w[0]) && w.length > 1 ? 2 : 1);
+    }
+    // timeout's duration is its first operand
+    if (name === "timeout" && w.length && /^\d+(\.\d+)?[smhd]?$/.test(w[0])) w = w.slice(1);
   }
   return w;
 }
@@ -242,9 +313,15 @@ export function classifyShell(line) {
   if (complex) return { decision: "ask", reason: `not followed by the classifier: ${complex}` };
   const commands = simpleCommands(tokens);
   if (!commands.length) return { decision: "ask", reason: "empty command" };
+  const state = { cwdIsSystem: false };
   for (const cmd of commands) {
-    const h = hardline(cmd);
+    const h = hardline(cmd, state);
     if (h) return { decision: "refuse", reason: h };
+    const first = unwrap(cmd.words)[0];
+    if (first === "cd" || first === "pushd") {
+      const to = unwrap(cmd.words)[1] ?? "~";
+      state.cwdIsSystem = to === "~" || to === "-" || Boolean(isDangerousDeleteTarget(to.endsWith("/") ? to : to, false));
+    }
   }
   for (const cmd of commands) {
     const f = floor(cmd);

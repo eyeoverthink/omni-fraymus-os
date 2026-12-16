@@ -7,8 +7,10 @@
 //  - Launch links: `/launch?token=<random>`, single use, valid 10 minutes.
 //    They are made from the command line only (server/main.mjs launch-link);
 //    no HTTP route creates one.
-//  - Sessions: a random id in the `omni_session` cookie (HttpOnly,
-//    SameSite=Strict, Path=/, Secure over HTTPS); stored hashed.
+//  - Sessions: a random id in a cookie (HttpOnly, SameSite=Strict, Path=/);
+//    stored hashed. Over HTTPS the cookie is `__Host-omni_session` (Secure, no
+//    Domain: the browser binds it to this exact host). Over loopback HTTP it is
+//    `omni_session`; see the limit noted at sessionCookieName below.
 //  - Agent tokens: scoped bearer tokens for outside agents on /mcp, each bound
 //    to one registered agent, stored hashed, revocable. They can never decide
 //    approvals: the routes that do are owner-session only.
@@ -22,6 +24,7 @@ import crypto from "node:crypto";
 import { db, get, all, run, home as coreHome } from "../core/store.mjs";
 
 export const SESSION_COOKIE = "omni_session";
+export const SECURE_SESSION_COOKIE = "__Host-omni_session";
 export const LAUNCH_TTL_MS = 10 * 60 * 1000;
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -136,10 +139,30 @@ export function parseCookies(header = "") {
   return out;
 }
 
+/**
+ * The session cookie's name. Over HTTPS, the `__Host-` prefix makes the browser
+ * refuse the cookie unless it is Secure, has Path=/ and no Domain, so no other
+ * host can set or shadow it.
+ *
+ * Limit: over plain HTTP on loopback there is no such prefix to use, and
+ * cookies are not port-scoped: another local server on another port of the same
+ * host name (localhost or 127.0.0.1) receives `omni_session` too, and could
+ * replay it here. The README states this limit; serve over HTTPS, or run no
+ * untrusted local web server, if that matters.
+ */
+export function sessionCookieName(secure = false) {
+  return secure ? SECURE_SESSION_COOKIE : SESSION_COOKIE;
+}
+
+/** The session id the request carries, under the name its scheme uses. */
+export function sessionFromRequest(req) {
+  return parseCookies(req.headers.cookie)[sessionCookieName(Boolean(req.socket?.encrypted))];
+}
+
 export function sessionCookie(value, { secure = false, maxAgeS = SESSION_TTL_MS / 1000 } = {}) {
-  return `${SESSION_COOKIE}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeS}${secure ? "; Secure" : ""}`;
+  return `${sessionCookieName(secure)}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeS}${secure ? "; Secure" : ""}`;
 }
 
 export function clearSessionCookie({ secure = false } = {}) {
-  return `${SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure ? "; Secure" : ""}`;
+  return `${sessionCookieName(secure)}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure ? "; Secure" : ""}`;
 }

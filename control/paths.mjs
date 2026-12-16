@@ -1,49 +1,77 @@
 // Path rules for file arguments.
 //
-// Inside the agent's workspace: reads and writes run. Outside it: reads of
-// ordinary files ask, writes ask, and a delete is a floor. Credential and
-// system-secret locations are refused outright, read or write: no approval is
+// Inside the agent's workspace: reads and writes run (subject to the mode).
+// Outside it: reads ask, writes ask, and a delete is a floor. Credential and
+// system-secret locations, and the system's own home folder (its keys, its
+// database, its record), are refused outright, read or write: no approval is
 // needed to read a private key, because nothing should.
+//
+// Paths are compared the way the most forgiving file system would read them:
+// case-insensitively (Windows and macOS), with trailing dots and spaces on a
+// name removed (Windows ignores them), and with NTFS alternate data streams
+// (`file::$DATA`, `file:stream`) refused, since they name the same file under
+// a different spelling.
 
 import path from "node:path";
 
 const SECRET_PATTERNS = [
   /(^|\/)\.ssh(\/|$)/, /(^|\/)\.gnupg(\/|$)/, /(^|\/)\.aws(\/|$)/, /(^|\/)\.azure(\/|$)/, /(^|\/)\.kube(\/|$)/,
   /(^|\/)\.docker\/config\.json$/, /(^|\/)\.netrc$/, /(^|\/)\.npmrc$/, /(^|\/)\.pypirc$/, /(^|\/)\.git-credentials$/,
-  /(^|\/)\.config\/gh(\/|$)/, /(^|\/)\.secrets(\/|$)/, /(^|\/)\.env(\.[^/]*)?$/,
-  /(^|\/)id_(rsa|ecdsa|ed25519|dsa)(\.pub)?$/, /\.(pem|key|p12|pfx|keystore|jks)$/i,
-  /^\/etc\/(shadow|gshadow|sudoers)/, /^\/proc\//, /^\/sys\//, /^\/var\/run\/docker\.sock$/, /^\/run\/docker\.sock$/,
-  /(^|\/)identity\.json$/, /(^|\/)operator\.key$/, /(^|\/)handoff\.key$/,
+  /(^|\/)\.config\/gh(\/|$)/, /(^|\/)\.secrets?(\/|$)/, /(^|\/)\.env(\.[^/]*)?$/,
+  /(^|\/)id_(rsa|ecdsa|ed25519|dsa)(\.pub)?$/, /\.(pem|key|p12|pfx|keystore|jks|kdbx|ppk|asc|gpg)$/,
+  /^\/etc\/(shadow|gshadow|sudoers|ssh)/, /^\/proc\//, /^\/sys\//, /^\/var\/run\/docker\.sock$/, /^\/run\/docker\.sock$/,
+  /(^|\/)identity\.json$/, /(^|\/)operator\.key$/, /(^|\/)handoff\.key$/, /(^|\/)owner\.key$/,
+  /(^|\/)(credentials|secrets?)(\.[a-z]+)?$/, /\/\.runtime(\/|$)/,
 ];
 
-function toPosix(p) {
-  return String(p).replace(/\\/g, "/");
+/**
+ * The comparable form of a path: forward slashes, lower case, trailing dots
+ * and spaces removed from every name. Returns null when the path names an
+ * alternate data stream or is otherwise not a plain path.
+ */
+export function canonicalPath(p) {
+  let s = String(p).replace(/\\/g, "/");
+  if (s.includes("\0")) return null;
+  // a drive letter is the only colon a plain path may hold
+  const drive = /^[a-zA-Z]:/.test(s) ? s.slice(0, 2) : "";
+  if (s.slice(drive.length).includes(":")) return null;
+  // \\?\ and \\.\ device paths are not plain paths either
+  if (/^\/\/[?.]\//.test(s)) return null;
+  s = s.split("/").map((seg) => (seg === "." || seg === ".." ? seg : seg.replace(/[. ]+$/, ""))).join("/");
+  return s.toLowerCase();
 }
 
-/** True if `target` resolves inside `root` (both resolved, no symlink check: see note). */
+/** True if `target` resolves inside `root`, comparing canonical forms. */
 export function inside(root, target) {
   if (!root) return false;
-  const r = path.resolve(root);
-  const t = path.resolve(r, target);
-  const rel = path.relative(r, t);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  const r = canonicalPath(path.resolve(root));
+  const t = canonicalPath(path.resolve(root, String(target)));
+  if (r === null || t === null) return false;
+  const base = r.endsWith("/") ? r : `${r}/`;
+  return t === r || t.startsWith(base);
 }
 
 /**
  * Classify a path argument.
- * Note: this judges the path as written, resolved against the workspace. Tools
- * that open files must still resolve symlinks and re-check with `inside()`
- * on the real path before writing (tools/ do this), because a link inside the
- * workspace can point outside it.
  *
+ * Tools that open files must still resolve symlinks and junctions and re-check
+ * the real path with `inside()` and `classifyPath()` before reading or writing,
+ * because a link inside the workspace can point outside it.
+ *
+ * @param {string} p
+ * @param {string|null} workspace  the agent's workspace (relative paths resolve here)
+ * @param {{ write?: boolean, remove?: boolean, home?: string }} o
  * @returns {{ decision: "allow"|"ask"|"refuse", reason: string, floor?: string }}
  */
-export function classifyPath(p, workspace, { write = false, remove = false } = {}) {
-  const posix = toPosix(p);
-  const resolved = toPosix(path.resolve(workspace || process.cwd(), p));
-  if (SECRET_PATTERNS.some((re) => re.test(posix) || re.test(resolved)))
+export function classifyPath(p, workspace, { write = false, remove = false, home = null } = {}) {
+  const resolvedRaw = path.resolve(workspace || process.cwd(), String(p));
+  const written = canonicalPath(p);
+  const resolved = canonicalPath(resolvedRaw);
+  if (written === null || resolved === null) return { decision: "refuse", reason: `${p} is not a plain file path (a stream name, device path or null byte)` };
+  if (SECRET_PATTERNS.some((re) => re.test(written) || re.test(resolved)))
     return { decision: "refuse", reason: `${p} is a credential or system-secret location` };
-  if (workspace && inside(workspace, p)) return { decision: "allow", reason: "inside the workspace" };
+  if (home && inside(home, resolvedRaw)) return { decision: "refuse", reason: `${p} is inside the system's own home folder (its keys, database and record)` };
+  if (workspace && inside(workspace, resolvedRaw)) return { decision: "allow", reason: "inside the workspace" };
   if (remove) return { decision: "ask", floor: "delete", reason: `deletes ${p}, outside the workspace` };
   if (write) return { decision: "ask", reason: `writes ${p}, outside the workspace` };
   return { decision: "ask", reason: `reads ${p}, outside the workspace` };

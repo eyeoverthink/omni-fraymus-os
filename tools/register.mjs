@@ -12,6 +12,8 @@ import { defineOSTool, getTool } from "../core/kernel.mjs";
 import { t } from "../core/schema.mjs";
 import { kvGet, home } from "../core/store.mjs";
 import { TOOLS, mcpToolContract } from "./index.mjs";
+import { assertNoSecrets } from "../core/util.mjs";
+import { classifyPath } from "../control/paths.mjs";
 import { createMcpClient, parseMcpConfig } from "./mcp_client.mjs";
 import { createKiwixClient, createPlaceLookup } from "../library/index.mjs";
 import { createEmbedder, openStore, createRetriever, createIngestor, takeFingerprint } from "../knowledge/index.mjs";
@@ -109,6 +111,21 @@ async function boundKnowledge() {
   return k;
 }
 
+/**
+ * The owner's answer to "the embedding model changed": confirm the new model
+ * for the existing vectors, or reset the store so documents are added again.
+ * Acts on the live store, so the knowledge tools see the change at once.
+ */
+export async function knowledgeEmbedderAction(action) {
+  const k = knowledge();
+  if (!k) return { ok: false, status: "unavailable", message: "the knowledge base is not configured (settings: knowledge.embedder)" };
+  if (!["confirm", "reset"].includes(action)) throw new Error('action must be "confirm" or "reset"');
+  await (k.bound ??= takeFingerprint(k.embedder).then((fp) => k.store.bindEmbedder(fp)));
+  const result = action === "confirm" ? k.store.confirmEmbedder() : k.store.resetForEmbedder();
+  k.bound = null; // bind again on the next use, against the new state
+  return { ok: true, action, result: result ?? null, restartNeeded: false };
+}
+
 const embedderChanged = (binding) => ({ ok: false, status: "embedder_changed", message: `the knowledge base was built with a different embedding model (${binding.reason}). Re-index it, or confirm the new model in settings.` });
 
 const toolContext = (signal) => {
@@ -189,16 +206,32 @@ export function registerOmniTools() {
     name: "knowledge_ingest",
     description: "Add a document to the knowledge base (text, Markdown or HTML).",
     effect: "write",
+    pathsAre: "read",
     // either text with a title, or a file path (.txt, .md, .html); a path is
     // judged by the gate's path rules like any other file argument
     inputSchema: t.object({ title: t.optional(t.string({ min: 1, max: 300 })), text: t.optional(t.string({ min: 1, max: 2_000_000 })), path: t.optional(t.string({ min: 1, max: 1000 })), format: t.optional(t.enum(["text", "markdown", "html"])), source: t.optional(t.string({ max: 1000 })) }),
     execute: async ({ title, text, path: file, format, source }) => {
       if (Boolean(text) === Boolean(file)) return { ok: false, status: "invalid", message: "give either text (with a title) or a path, not both" };
+      // the knowledge base is shared by every agent: nothing secret goes in
+      let resolvedFile = null;
+      if (file) {
+        // the gate judged the path as written; judge the real path again here,
+        // after links and junctions are resolved, against the same rules
+        const workspace = settings().workspace ?? process.env.OMNI_WORKSPACE ?? path.join(home, "workspace");
+        let real;
+        try { real = fs.realpathSync.native(path.resolve(workspace, file)); } catch { return { ok: false, status: "invalid", message: `no such file: ${file}` }; }
+        const verdict = classifyPath(real, workspace, { home });
+        if (verdict.decision === "refuse") return { ok: false, status: "refused", message: verdict.reason };
+        if (!/\.(txt|md|markdown|html?|text)$/i.test(real)) return { ok: false, status: "invalid", message: "only .txt, .md and .html files can be added" };
+        resolvedFile = real;
+      }
+      try { assertNoSecrets(text ?? fs.readFileSync(resolvedFile, "utf8"), "a knowledge document"); }
+      catch (error) { return { ok: false, status: "refused", message: `${error.message}; the knowledge base is shared by every agent, so secrets are never added` }; }
       if (text && !title) return { ok: false, status: "invalid", message: "text needs a title" };
       const k = await boundKnowledge();
       if (!k) return unavailable("the knowledge base", "knowledge.embedder");
       if (k.mismatch) return embedderChanged(k.mismatch);
-      if (file) return { ok: true, ...(await k.ingestor.ingestFile(file, { title, format })) };
+      if (resolvedFile) return { ok: true, ...(await k.ingestor.ingestFile(resolvedFile, { title, format })) };
       return { ok: true, ...(await k.ingestor.ingestText({ title, text, format: format ?? "text", source })) };
     },
   });

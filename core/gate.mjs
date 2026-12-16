@@ -12,14 +12,19 @@
 //           again with that approval's id, and runs once.
 //   refuse  the call is recorded as refused and does not run
 
-import { db, all, get, run } from "./store.mjs";
+import path from "node:path";
+import { db, all, get, run, kvGet, home } from "./store.mjs";
 import { append } from "./ledger.mjs";
 import { now, canonical, sha256 } from "./util.mjs";
 import { requestApproval, requireApproval } from "./approvals.mjs";
 import { getAgent } from "./agents.mjs";
 import { certLadder } from "./agencygate.mjs";
 import { decide, grantKey, MODES } from "../control/policy.mjs";
+import { getTool } from "./kernel.mjs";
 
+db.exec(`CREATE TABLE IF NOT EXISTS approval_origins(
+  id TEXT PRIMARY KEY, origin TEXT NOT NULL, reason TEXT, floor TEXT, created INTEGER NOT NULL
+);`);
 db.exec(`CREATE TABLE IF NOT EXISTS grants(
   key TEXT NOT NULL, agent TEXT NOT NULL, created INTEGER NOT NULL, createdBy TEXT NOT NULL,
   PRIMARY KEY(key, agent)
@@ -34,7 +39,7 @@ export function listGrants(agent = "") {
 /** An "always allow" for one exact key, for one agent. Floors are never covered. */
 export function addGrant({ key, agent, by = "operator" }) {
   if (by !== "operator") throw Error("only the owner can grant");
-  if (typeof key !== "string" || !/^(tool|shell|host):[^\s]{1,200}( [^\s]{1,100})?$/.test(key)) throw Error("invalid grant key");
+  if (typeof key !== "string" || key.length > 600 || /[\r\n]/.test(key) || !/^(tool:[a-z][a-z0-9_]{1,63}|host:[A-Za-z0-9.-]{1,253}|shell:\S.*)$/.test(key)) throw Error("invalid grant key");
   if (!getAgent(agent)) throw Error(`unknown agent ${agent}`);
   run("INSERT OR IGNORE INTO grants VALUES(?,?,?,?)", key, agent, now(), by);
   append("grant.add", by, { key, agent });
@@ -55,7 +60,12 @@ export function policyContext(actor) {
   let certLevel = 0;
   try { certLevel = certLadder(actor)?.level ?? 0; } catch { certLevel = 0; }
   const grants = new Set(all("SELECT key FROM grants WHERE agent=?", actor).map((r) => r.key));
-  return { mode, certLevel, grants, workspace: agent?.workspace ?? process.env.OMNI_WORKSPACE ?? null };
+  // the workspace: the agent's own, else the one in the owner's settings, else
+  // <home>/workspace; never "none", so that relative paths never resolve
+  // against wherever the server happened to be started
+  const settings = kvGet("omni.settings", {}) ?? {};
+  const workspace = agent?.workspace ?? settings.workspace ?? process.env.OMNI_WORKSPACE ?? path.join(home, "workspace");
+  return { mode, certLevel, grants, workspace, home };
 }
 
 /**
@@ -65,7 +75,7 @@ export function policyContext(actor) {
 export function gate(tool, args, actor, { approvalId } = {}) {
   if (UNGATED.has(actor)) return { action: "run", reason: "the owner or the kernel" };
   const context = policyContext(actor);
-  const call = { tool: tool.name, effect: tool.effect, floor: tool.floor, args };
+  const call = { tool: tool.name, effect: tool.effect, floor: tool.floor, pathsAre: tool.pathsAre, args };
   const decision = decide(call, context);
   const argsHash = sha256(canonical(args ?? {}));
 
@@ -89,12 +99,37 @@ export function gate(tool, args, actor, { approvalId } = {}) {
       payload: args ?? {},
       ttlMs: Number(process.env.OMNI_APPROVAL_TTL_MS) || 24 * 60 * 60 * 1000,
     });
+    run("INSERT OR REPLACE INTO approval_origins VALUES(?,?,?,?,?)", approval.id, "gate", decision.reason, decision.floor ?? null, now());
     append("tool.paused", actor, { tool: tool.name, approvalId: approval.id, reason: decision.reason, floor: decision.floor ?? null, grantKey: decision.grantKey ?? null, argsHash });
     throw Object.assign(new Error(`waiting for the owner's approval: ${decision.reason}`), {
       code: "tool/approval-required", tool: tool.name, approvalId: approval.id, decision,
     });
   }
   return decision;
+}
+
+/**
+ * What the owner sees on an approval card. Whoever created the request, the
+ * floor and the risk are worked out here, from the call itself, with the same
+ * policy the gate uses: an agent cannot make a request look safer than the
+ * gate would have judged it.
+ */
+export function describeApproval(row) {
+  const origin = get("SELECT * FROM approval_origins WHERE id=?", row.id);
+  const name = /^tool\.([a-z][a-z0-9_]{1,63})$/.exec(row.action ?? "")?.[1];
+  const tool = name ? getTool(name) : null;
+  let judged = null;
+  if (tool) {
+    const context = policyContext(row.actor);
+    judged = decide({ tool: name, effect: tool.effect, floor: tool.floor, pathsAre: tool.pathsAre, args: row.payload ?? {} }, { ...context, mode: "ask" });
+  }
+  return {
+    origin: origin?.origin ?? "agent",
+    originText: origin ? "the gate held this call" : "the agent asked for this approval itself",
+    reason: origin?.reason ?? judged?.reason ?? null,
+    floor: origin?.floor ?? judged?.floor ?? null,
+    refusedByGate: judged?.action === "refuse" ? judged.reason : null,
+  };
 }
 
 export { grantKey };

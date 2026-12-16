@@ -192,7 +192,15 @@ export function registerCoreTools() {
     description: "Search or list agent memory without exposing secret-like stored content.",
     effect: "read",
     inputSchema: t.object({ query: t.optional(t.string({ max: 500 })), agent: optionalId, kind: t.optional(t.string({ max: 80 })), id: t.optional(t.string({ min: 1, max: 100 })), limit }),
-    execute: async (input) => input.id ? getMemory(input.id) : input.query ? searchMemory(input) : listMemory(input),
+    // an agent reads its own memory only; the owner and the kernel read everyone's
+    execute: async (input, context) => {
+      const bound = privilegedActor(context.actor) ? input : { ...input, agent: context.actor };
+      if (bound.id) {
+        const row = getMemory(bound.id);
+        return row && (privilegedActor(context.actor) || row.agent === context.actor) ? row : null;
+      }
+      return bound.query ? searchMemory(bound) : listMemory(bound);
+    },
   });
 
   defineOSTool({
@@ -332,7 +340,15 @@ export function registerCoreTools() {
     effect: "write",
     inputSchema: t.object({ action: t.string({ min: 1, max: 100 }), actor: t.id(), payload: t.optional(anyObject), ttlMs: t.optional(t.integer({ min: 1000, max: 86400000 })) }),
     execute: async (input, context) => {
-      if (!["operator", "kernel"].includes(context.actor) && input.actor !== context.actor) throw Error("Cannot request approval for another agent");
+      if (!["operator", "kernel"].includes(context.actor)) {
+        if (input.actor !== context.actor) throw Error("Cannot request approval for another agent");
+        // an agent may ask in advance only for a call to one of its own tools, for a short time;
+        // the card shows the call's real risk and floor, worked out by the gate's policy
+        const name = /^tool\.([a-z][a-z0-9_]{1,63})$/.exec(input.action)?.[1];
+        if (!name || !actorCan(context.actor, name)) throw Error("An agent may request approval only for a call to one of its own tools");
+        if (name === "approval_decide" || name === "approval_request") throw Error("Approvals cannot be requested for approval tools");
+        input = { ...input, ttlMs: Math.min(input.ttlMs ?? 3600000, 3600000) };
+      }
       return requestApproval(input);
     },
   });
@@ -350,7 +366,11 @@ export function registerCoreTools() {
     description: "List durable high-stakes approval requests and decisions.",
     effect: "read",
     inputSchema: t.object({ status: t.optional(t.string({ max: 40 })), limit }),
-    execute: async (input) => listApprovals(input),
+    // an agent sees its own requests only
+    execute: async (input, context) => {
+      const rows = listApprovals(input);
+      return privilegedActor(context.actor) ? rows : rows.filter((r) => r.actor === context.actor);
+    },
   });
 
   defineOSTool({

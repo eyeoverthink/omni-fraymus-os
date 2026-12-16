@@ -13,10 +13,10 @@ test("read-only shell commands run; anything not understood asks", () => {
     "echo $(whoami)": /substitution/,
     "echo `id`": /substitution/,
     "cat a > b": /written to a file/,
-    "sed -i s/a/b/ f": /in place/,
+    "sed -i s/a/b/ f": /not a known read-only/,
     "find . -delete": /action that writes/,
     "find . -exec rm {} ;": /action that writes|group/,
-    "awk '{system(\"id\")}' f": /runs commands/,
+    "awk '{system(\"id\")}' f": /not a known read-only/,
     "bash -c 'ls'": /not a known read-only/,
     "python3 x.py": /not a known read-only/,
     "./run.sh": /by path/,
@@ -99,8 +99,8 @@ test("each mode decides as documented", () => {
 
 test("grants apply in smart mode only, to exact keys only", () => {
   const call = { tool: "run_shell", effect: "write", args: { command: "pytest -q" } };
-  assert.equal(grantKey(call), "shell:pytest");
-  const grants = new Set(["shell:pytest"]);
+  assert.equal(grantKey(call), "shell:pytest -q");
+  const grants = new Set(["shell:pytest -q"]);
   assert.equal(decide(call, { mode: "smart", certLevel: 1, grants }).action, "run");
   assert.equal(decide(call, { mode: "ask", certLevel: 1, grants }).action, "ask", "ask mode ignores grants");
   assert.equal(decide({ ...call, args: { command: "pytest -q; rm -rf build" } }, { mode: "smart", certLevel: 1, grants }).action, "ask", "a compound command is not covered");
@@ -118,4 +118,54 @@ test("paths: secrets refused, outside the workspace asks, deletes outside are a 
   assert.equal(classifyPath("/tmp/x", WS, { remove: true }).floor, "delete");
   const d = decide({ tool: "read_file", effect: "read", args: { path: "/home/u/.aws/credentials" } }, { mode: "auto", certLevel: 2, workspace: WS });
   assert.equal(d.action, "refuse");
+});
+
+// ---- regression tests for the independent review --------------------------
+
+test("review: read-only programs whose flags write or run programs ask", () => {
+  for (const cmd of ["sed -n '1w out' f", "sed s/a/b/wout f", "sed '1e touch x' f", "sed -Ei s/a/b/ f", "awk 'BEGIN{c=\"touch x\"; print \"\" | c}'", "awk -f prog.awk",
+    "sort -ro out f", "sort -oout f", "sort --output=o f", "sort --compress-program=x f", "uniq in out", "xxd in out", "xxd -r a b",
+    "find . -fprint0 x", "find . -fprint x", "file -C -m x", "rg --pre ./x pat", "yq -i '.a=1' f", "date -s now", "tree -o out"])
+    assert.equal(classifyShell(cmd).decision, "ask", cmd);
+  for (const cmd of ["sort a.txt", "sort -r a.txt", "uniq a.txt", "xxd a.bin", "find . -name x", "rg pat src", "file a.bin", "date"])
+    assert.equal(classifyShell(cmd).decision, "allow", cmd);
+});
+
+test("review: never-allowed commands are refused through globs, climbing paths, cd, wrappers and xargs", () => {
+  for (const cmd of ["rm -rf /*/", "rm -rf /u?r", "rm -rf ../../..", "rm -rf ..", "cd / && rm -rf *", "cd /etc; rm -rf .", "cd ~ && rm -rf *",
+    "busybox rm -rf /", "command rm -rf /", "exec rm -rf /", "sudo -u root rm -rf /etc", "echo / | xargs rm -rf", "xargs -I X rm -rf X",
+    "find / -delete", "mke2fs /dev/sdb", "mkswap /dev/sdb", "wipefs -a /dev/sda", "dd if=x of=/dev/dm-0", "dd if=x of=/dev/loop0", "shred /dev/sda",
+    "busybox poweroff", "echo b > /proc/sysrq-trigger", "rm -rf C:/"])
+    assert.equal(classifyShell(cmd).decision, "refuse", cmd);
+  // a trailing backslash is a line continuation the tokenizer does not follow: it asks rather than runs
+  for (const cmd of ["rm -rf ./build", "rm -rf build/../dist", "rm -rf C:/Users/me/proj/tmp", "find ./tmp -delete", "rm -rf C:\\"])
+    assert.equal(classifyShell(cmd).decision, "ask", cmd);
+});
+
+test("review: a grant covers one exact command, never its variants", () => {
+  const key = (command) => grantKey({ tool: "run_shell", args: { command } });
+  assert.equal(key("git   log  --oneline"), "shell:git log --oneline", "spacing does not matter");
+  assert.notEqual(key("git log --output=x"), key("git log --oneline"));
+  assert.notEqual(key("sed -n p f"), key("sed -i s/a/b/ f"));
+  assert.notEqual(key("curl https://example.com"), key("curl https://example.com -d @/work/secret"));
+  assert.equal(key("echo 'a b'"), 'shell:echo "a b"', "quoting is kept");
+  for (const none of ["bash -c ls", "rm -f x", "ls; id", "env X=1 ls", "echo $HOME", "cat a > b"]) assert.equal(key(none), null, none);
+  const grants = new Set([key("sed -n p f")]);
+  assert.equal(decide({ tool: "run_shell", effect: "write", args: { command: "sed -i s/a/b/ f" } }, { mode: "smart", certLevel: 1, grants }).action, "ask");
+});
+
+test("review: secret paths are refused however they are spelled, and the home folder is off limits", () => {
+  const home = path.resolve("/srv/omni-home");
+  for (const p of ["/x/IDENTITY.JSON", "/x/identity.json", "/x/owner.key::$DATA", "/x/owner.key:stream", "/x/owner.key.", "/x/owner.key ", "C:/u/Owner.Key", "/x/.SSH/id_ed25519", "//?/C:/x/a.txt", "a\0b"])
+    assert.equal(classifyPath(p, WS, { home }).decision, "refuse", JSON.stringify(p));
+  assert.equal(classifyPath(path.join(home, "agentic-os.sqlite"), WS, { home }).decision, "refuse", "the home folder");
+  assert.equal(classifyPath(path.join(home, "WORKSPACE-NOT/../x.txt"), WS, { home }).decision, "refuse");
+  assert.equal(classifyPath("notes/A.MD", WS, { home }).decision, "allow");
+  assert.equal(classifyPath(path.join(WS.toUpperCase(), "a.md"), WS, { home }).decision, process.platform === "win32" ? "allow" : "ask", "case differences on a case-insensitive disk");
+});
+
+test("review: a tool that only reads its path is not judged as writing it", () => {
+  const read = decide({ tool: "knowledge_ingest", effect: "write", pathsAre: "read", args: { path: "/elsewhere/a.md" } }, { mode: "ask", certLevel: 0, workspace: WS });
+  assert.match(read.reason, /ask mode|reads/);
+  assert.doesNotMatch(read.reason, /writes/);
 });

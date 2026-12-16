@@ -85,6 +85,8 @@ function insertMessage({ threadId, role, actor, text, jobId = null }) {
  */
 export function postMessage({ threadId, agent, text, actor = "operator", kind = "reply" }) {
   if (!/^[A-Za-z0-9_.:-]{1,100}$/.test(agent || "")) throw Error("invalid agent id");
+  // the kernel and the owner are not agents: their tool calls pass the gate unasked
+  if (agent === "kernel" || agent === "operator") throw Error(`${agent} does not take messages; only agents do`);
   if (typeof text !== "string" || !text.trim()) throw Error("message text required");
   if (!JOB_KINDS.includes(kind)) throw Error(`job kind must be one of ${JOB_KINDS.join(", ")}`);
   return tx(() => {

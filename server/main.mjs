@@ -44,6 +44,24 @@ async function start() {
   }
 
   const registerFile = path.join(root, "tools", "register.mjs");
+  // confirming or resetting the knowledge base's embedder (POST /api/knowledge/embedder):
+  // tools/register.mjs's own action when it has one (it acts on its live store), else the
+  // store file directly (the running tools then see it after a restart)
+  let knowledgeEmbedder = null;
+  if (fs.existsSync(registerFile)) {
+    try {
+      const register = await import(pathToFileURL(registerFile).href);
+      if (typeof register.knowledgeEmbedderAction === "function") knowledgeEmbedder = (action) => register.knowledgeEmbedderAction(action);
+    } catch { /* reported below */ }
+  }
+  if (!knowledgeEmbedder) {
+    try {
+      const { createKnowledgeEmbedderAction } = await import("./knowledge-embedder.mjs");
+      knowledgeEmbedder = createKnowledgeEmbedderAction({ home: store.home });
+    } catch (error) {
+      console.error(`The knowledge embedder action is unavailable (${error.message}).`);
+    }
+  }
   if (fs.existsSync(registerFile)) {
     try {
       const { registerOmniTools } = await import(pathToFileURL(registerFile).href);
@@ -87,6 +105,8 @@ async function start() {
       const { createEngine } = await import("../engines/index.mjs");
       const workspace = settings.workspace || process.env.OMNI_WORKSPACE || path.join(store.home, "workspace");
       fs.mkdirSync(workspace, { recursive: true });
+      // the gate's path rules resolve relative paths in, and allow writes in, this folder
+      process.env.OMNI_WORKSPACE ??= workspace;
       runtime = createRuntime({
         // read at each turn, so a change made in Settings applies to the next turn
         engineFor(agentId) {
@@ -97,6 +117,8 @@ async function start() {
           return createEngine(account);
         },
         skillsDir: settings.skillsDir || path.join(root, "skills"),
+        // skills the owner allows although the skill guard flags them
+        allowSkills: Array.isArray(settings.allowSkills) ? settings.allowSkills : [],
         workspace,
       });
     } catch (error) {
@@ -113,13 +135,32 @@ async function start() {
   const routines = await import("../routines/index.mjs");
   routines.registerRoutineTools();
   const runner = routines.createRoutineRunner({
-    post: (r) => runtime.postMessage({ threadId: r.threadId ?? undefined, agent: r.agent, text: r.instructions, actor: r.createdBy, kind: "task" }),
+    // the text says who set the routine up: an agent's own routine is not the owner's words
+    post: (r) => runtime.postMessage({
+      threadId: r.threadId ?? undefined,
+      agent: r.agent,
+      text: `[Routine "${r.name}", set up by ${r.createdBy === "operator" ? "the owner" : `the agent ${r.createdBy}, not by the owner`}]
+${r.instructions}`,
+      actor: r.createdBy,
+      kind: "task",
+    }),
     isActive: (jobId) => ["queued", "running", "waiting_approval"].includes(runtime.getJob?.(jobId)?.status),
   });
   if (runtime.postMessage && !runtime.minimal) runner.start();
 
+  // every 60 s: a job waiting on an approval that expired, or was decided while this
+  // runtime missed it, continues
+  const { startApprovalSweep } = await import("./sweep.mjs");
+  const { getApproval } = await import("../core/approvals.mjs");
+  const stopSweep = runtime.minimal ? () => {} : startApprovalSweep({
+    runtime,
+    getApproval,
+    onResult: (out) => { if (out.resumed.length || out.failed.length) console.log(`Approval sweep: ${out.resumed.length} job(s) continued${out.failed.length ? `, ${out.failed.length} could not (${out.failed.map((f) => f.error).join("; ").slice(0, 300)})` : ""}.`); },
+    onError: (error) => console.error(`Approval sweep failed: ${error.message}`),
+  });
+
   const { createServer } = await import("./app.mjs");
-  const server = createServer({ runtime, settings, home: store.home });
+  const server = createServer({ runtime, settings, home: store.home, knowledgeEmbedder });
   server.on("error", (error) => {
     console.error(`Could not listen on ${host}:${port}: ${error.message}`);
     process.exit(1);
@@ -135,7 +176,7 @@ async function start() {
     console.error(error.message);
     process.exit(1);
   }
-  const stop = () => { runner.stop(); return server.shutdown().then(() => process.exit(0)); };
+  const stop = () => { runner.stop(); stopSweep(); return server.shutdown().then(() => process.exit(0)); };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
 }

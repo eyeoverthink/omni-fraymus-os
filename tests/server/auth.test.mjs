@@ -9,7 +9,7 @@ const home = freshHome("auth");
 process.env.OMNI_HOME = home;
 
 const { createServer, ROUTES } = await import("../../server/app.mjs");
-const { createAuth, sessionCookie, LAUNCH_TTL_MS } = await import("../../server/auth.mjs");
+const { createAuth, sessionCookie, clearSessionCookie, sessionCookieName, LAUNCH_TTL_MS, SESSION_TTL_MS } = await import("../../server/auth.mjs");
 const { all } = await import("../../core/store.mjs");
 const { bootKernel } = await import("../../core/boot.mjs");
 bootKernel();
@@ -149,6 +149,48 @@ test("a loopback server refuses requests addressed to other host names", async (
     req.end();
   });
   assert.equal(status, 421);
+});
+
+test("the Host must be exactly a loopback name with this server's port", async () => {
+  const port = server.address().port;
+  const send = (host) => new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, path: "/health", headers: { host } }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.on("error", reject);
+    req.end();
+  });
+  for (const host of [`localhost:${port}`, `127.0.0.1:${port}`, `127.0.0.2:${port}`, `[::1]:${port}`, `LOCALHOST:${port}`]) assert.equal(await send(host), 200, host);
+  for (const host of [`evil.localhost:${port}`, `a.b.localhost:${port}`, `localhost.evil.example:${port}`, `127.0.0.1:${port + 1}`, "localhost", `[::2]:${port}`, `127.0.0.1.nip.io:${port}`, `0x7f000001:${port}`, `127.1:${port}`, `[::ffff:127.0.0.1]:${port}`]) {
+    assert.equal(await send(host), 421, JSON.stringify(host));
+  }
+});
+
+test("an expired session is refused", async () => {
+  const owner = client(base, await login(server, base));
+  assert.equal((await owner.get("/api/status")).status, 200);
+  clock += SESSION_TTL_MS - 60_000;
+  assert.equal((await owner.get("/api/status")).status, 200, "still valid a minute before it expires");
+  clock += 120_000;
+  const expired = await owner.get("/api/status");
+  assert.equal(expired.status, 401, "refused a minute after");
+  assert.equal(expired.body.error.code, "auth/session-required");
+  assert.equal((await owner.get("/")).status, 302);
+  // and at the module level, with its own clock
+  let t = 5_000_000;
+  const auth = createAuth({ home, now: () => t });
+  const session = auth.consumeLaunch(auth.launchUrl().split("token=")[1]);
+  assert.equal(auth.sessionValid(session), true);
+  t += SESSION_TTL_MS;
+  assert.equal(auth.sessionValid(session), false);
+});
+
+test("the session cookie is __Host-omni_session over HTTPS, omni_session over loopback HTTP", () => {
+  assert.equal(sessionCookieName(true), "__Host-omni_session");
+  assert.equal(sessionCookieName(false), "omni_session");
+  const secure = sessionCookie("abc", { secure: true });
+  assert.match(secure, /^__Host-omni_session=abc; HttpOnly; SameSite=Strict; Path=\/;.*; Secure$/);
+  assert.doesNotMatch(secure, /Domain=/i, "a __Host- cookie has no Domain");
+  assert.match(sessionCookie("abc"), /^omni_session=abc;/);
+  assert.match(clearSessionCookie({ secure: true }), /^__Host-omni_session=;.*Max-Age=0.*; Secure$/);
 });
 
 test("logout ends the session", async () => {

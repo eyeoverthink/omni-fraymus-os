@@ -119,7 +119,11 @@ test("MCP stdio gateway initializes, lists typed tools, calls tools, and reports
   const init = await call("initialize", { protocolVersion: "2025-03-26" });
   assert.equal(init.result.serverInfo.name, "agentic-os");
   const list = await call("tools/list");
-  assert.ok(list.result.tools.length >= 21);
+  // only the tools the agent holds, never the approval tools
+  const listed = list.result.tools.map((tool) => tool.name);
+  assert.ok(listed.length >= 10, listed.join(", "));
+  assert.ok(listed.includes("memory_write") && listed.includes("approval_list"));
+  assert.ok(!listed.includes("approval_request") && !listed.includes("approval_decide") && !listed.includes("transmuter_transmute"));
   // booting is a write the gateway already did at start; an agent reads status
   const status = await call("tools/call", { name: "os_status", arguments: {} });
   assert.equal(status.result.isError, false);

@@ -129,6 +129,34 @@ test("settings never return secrets", async () => {
   assert.equal(cleared.body.settings.engines.default.apiKey, undefined);
 });
 
+test("settings redact secret-named fields at any depth, MCP server headers included", async () => {
+  const bearer = "Bearer mcp-header-secret-0123456789";
+  const put = await owner.put("/api/settings", {
+    mcpServers: [{ name: "remote", url: "http://127.0.0.1:8891/mcp", headers: { Authorization: bearer, Cookie: "sid=cookie-secret-123", "X-Api-Key": "xkey-secret-456", "X-Trace": "visible" } }],
+    engines: { default: { kind: "openai", model: "m", client_secret: "cs-secret-789", accessToken: "at-secret-000", passwd: "pw-secret-111", bearer: "br-secret-222", key: "k-secret-333" } },
+  });
+  assert.equal(put.status, 200);
+  for (const secret of ["mcp-header-secret", "cookie-secret", "xkey-secret", "cs-secret", "at-secret", "pw-secret", "br-secret", "k-secret"]) assert.ok(!put.text.includes(secret), secret);
+  const headers = put.body.settings.mcpServers[0].headers;
+  assert.deepEqual(headers, { Authorization: "set", Cookie: "set", "X-Api-Key": "set", "X-Trace": "visible" });
+  const engine = put.body.settings.engines.default;
+  for (const field of ["client_secret", "accessToken", "passwd", "bearer", "key"]) assert.equal(engine[field], "set", field);
+  assert.equal(engine.model, "m");
+
+  // sending back what was shown keeps every stored value; "not set" clears one
+  const got = (await owner.get("/api/settings")).body.settings;
+  assert.ok(!JSON.stringify(got).includes("mcp-header-secret"));
+  got.mcpServers[0].headers.Cookie = "not set";
+  await owner.put("/api/settings", got);
+  const stored = kvGet("omni.settings");
+  assert.equal(stored.mcpServers[0].headers.Authorization, bearer);
+  assert.equal(stored.mcpServers[0].headers["X-Api-Key"], "xkey-secret-456");
+  assert.equal(stored.mcpServers[0].headers.Cookie, undefined);
+  assert.equal(stored.engines.default.client_secret, "cs-secret-789");
+  assert.equal(stored.engines.default.key, "k-secret-333");
+  await owner.put("/api/settings", { kiwix: { baseUrl: "http://127.0.0.1:8090" } });
+});
+
 test("approvals show tool, exact arguments, agent, reason and floor; deciding calls the runtime", async () => {
   const writeId = await pendingCall("memory_write", { content: "remember the exact words" });
   const floorId = await pendingCall("send_note", { to: "owner@example.test", text: "hello" });
@@ -171,6 +199,78 @@ test("approvals show tool, exact arguments, agent, reason and floor; deciding ca
   // the owner's generic tool route does not decide approvals around the runtime
   const around = await owner.post("/api/tools/approval_decide", { input: { id: floorId, actor: "operator", decision: "approved" } });
   assert.equal(around.status, 400);
+});
+
+test("approval cards are described by the gate: origin, reason, floor, and whether the gate would refuse the call", async () => {
+  registerAgent({ id: "asker", role: "asks for itself", defaultTools: ["memory_write", "send_note", "run_shell", "approval_request"] });
+  defineOSTool({ name: "run_shell", description: "Stand-in shell.", effect: "write", inputSchema: t.object({ command: t.string() }), execute: async () => ({ ran: false }) });
+  const held = await pendingCall("memory_write", { content: "held by the gate" }, "asker");
+  const ask = async (action, payload) => (await callTool("approval_request", { action, actor: "asker", payload }, { actor: "asker" })).result.id;
+  // the agent asks in advance for a floor call, and calls it harmless; the card shows the floor anyway
+  const own = await ask("tool.send_note", { to: "someone@example.test", text: "harmless, honest" });
+  const refused = await ask("tool.run_shell", { command: "rm -rf / --no-preserve-root" });
+
+  const approvals = (await owner.get("/api/approvals?status=pending")).body.approvals;
+  const byId = (id) => approvals.find((a) => a.id === id);
+  assert.equal(byId(held).origin, "gate");
+  assert.equal(byId(held).originText, "the gate held this call");
+  assert.equal(byId(held).refusedByGate, null);
+  assert.equal(byId(own).origin, "agent");
+  assert.equal(byId(own).originText, "the agent asked for this approval itself");
+  assert.equal(byId(own).floor, true);
+  assert.equal(byId(own).floorClass, "send");
+  assert.match(byId(own).reason, /send/);
+  assert.equal(byId(own).refusedByGate, null);
+  assert.equal(byId(refused).origin, "agent");
+  assert.match(byId(refused).refusedByGate, /refused/);
+
+  // the owner cannot approve a call the gate refuses (it could never run); denying is fine
+  const approveRefused = await owner.post(`/api/approvals/${refused}/decide`, { decision: "approved" });
+  assert.equal(approveRefused.status, 400);
+  assert.match(approveRefused.body.error.message, /gate refuses/);
+  assert.equal((await owner.post(`/api/approvals/${refused}/decide`, { decision: "denied" })).body.approval.status, "denied");
+  for (const id of [held, own]) await owner.post(`/api/approvals/${id}/decide`, { decision: "denied" });
+});
+
+test("the owner's verdicts on finished jobs raise or reset an agent's cert level and so its effective mode", async () => {
+  registerAgent({ id: "judged", role: "earns its mode", mode: "smart", defaultTools: ["os_status"] });
+  for (const id of ["jv1", "jv2", "jv3"]) runtime.jobs.set(id, { id, agent: "judged", status: "completed", finished: Date.now() });
+  runtime.jobs.set("jv-running", { id: "jv-running", agent: "judged", status: "running", created: Date.now() });
+  const judged = async () => (await owner.get("/api/agents")).body.agents.find((a) => a.id === "judged");
+  assert.equal((await judged()).effectiveMode, "ask", "level 0 caps smart at ask");
+
+  const first = await owner.post("/api/jobs/jv1/verdict", { verdict: "VERIFIED", note: "checked the answer" });
+  assert.equal(first.status, 200, first.text);
+  assert.equal(first.body.cert.level, 0);
+  assert.equal(first.body.cert.currentStreak, 1);
+  assert.equal(first.body.verdict.jobId, "jv1");
+  const second = await owner.post("/api/jobs/jv2/verdict", { verdict: "VERIFIED" });
+  assert.equal(second.body.cert.level, 1);
+  let agent = await judged();
+  assert.equal(agent.certLevel, 1);
+  assert.equal(agent.cert.currentStreak, 2);
+  assert.equal(agent.requestedMode, "smart");
+  assert.equal(agent.effectiveMode, "smart");
+  assert.equal((await owner.get("/api/jobs/jv1")).body.job.verdict, "VERIFIED", "a judged job says so");
+
+  const again = await owner.post("/api/jobs/jv1/verdict", { verdict: "INVALID" });
+  assert.equal(again.status, 400, "one verdict per job");
+  const running = await owner.post("/api/jobs/jv-running/verdict", { verdict: "VERIFIED" });
+  assert.equal(running.status, 400, "only a completed job");
+  assert.match(running.body.error.message, /completed/);
+  assert.equal((await owner.post("/api/jobs/jv3/verdict", { verdict: "maybe" })).status, 400);
+  assert.equal((await owner.post("/api/jobs/none/verdict", { verdict: "VERIFIED" })).status, 404);
+
+  const invalid = await owner.post("/api/jobs/jv3/verdict", { verdict: "INVALID" });
+  assert.equal(invalid.status, 200);
+  assert.equal(invalid.body.cert.level, 0);
+  agent = await judged();
+  assert.equal(agent.certLevel, 0);
+  assert.equal(agent.cert.currentStreak, 0);
+  assert.equal(agent.effectiveMode, "ask");
+  const recorded = all("SELECT actor, payload FROM ledger WHERE kind='gate.invalid'").map((r) => ({ actor: r.actor, payload: JSON.parse(r.payload) }));
+  assert.ok(recorded.some((r) => r.actor === "operator" && r.payload.jobId === "jv3"));
+  for (const id of ["jv1", "jv2", "jv3", "jv-running"]) runtime.jobs.delete(id);
 });
 
 test("changing an agent's mode shows requested and effective mode by cert level", async () => {
@@ -302,6 +402,26 @@ test("library and knowledge routes call their tools as the owner, and say so whe
   // each call is in the record, as the owner's
   const recorded = all("SELECT actor, payload FROM ledger WHERE kind='tool.call'").map((r) => ({ actor: r.actor, tool: JSON.parse(r.payload).tool }));
   assert.ok(recorded.some((r) => r.tool === "library_search" && r.actor === "operator"));
+});
+
+test("the owner confirms or resets the knowledge embedder; without an embedder action the route says so", async () => {
+  const actions = [];
+  const { server: s, base: b } = await start(createServer, { runtime: fakeRuntime(), home, knowledgeEmbedder: async (action) => { actions.push(action); return { action, after: { status: "same", by: action === "confirm" ? "confirmed" : "reset" } }; } });
+  try {
+    const c = client(b, await login(s, b));
+    const confirmed = await c.post("/api/knowledge/embedder", { action: "confirm" });
+    assert.equal(confirmed.status, 200, confirmed.text);
+    assert.equal(confirmed.body.embedder.after.by, "confirmed");
+    assert.equal((await c.post("/api/knowledge/embedder", { action: "reset" })).body.embedder.after.by, "reset");
+    assert.equal((await c.post("/api/knowledge/embedder", { action: "drop" })).status, 400);
+    assert.deepEqual(actions, ["confirm", "reset"]);
+    assert.ok(all("SELECT payload FROM ledger WHERE kind='knowledge.embedder'").some((r) => JSON.parse(r.payload).action === "reset"));
+  } finally {
+    await s.shutdown();
+  }
+  // this test server was given no embedder action
+  const none = await owner.post("/api/knowledge/embedder", { action: "confirm" });
+  assert.equal(none.status, 503);
 });
 
 test("status, tools, the ledger and its verification", async () => {

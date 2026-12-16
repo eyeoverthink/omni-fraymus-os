@@ -58,6 +58,12 @@ export function requireApproval(id,action,actor,presentedPayload){
   if(row.actor!==actor) throw Error("Approval requester does not match acting agent");
   if(row.status==="spent") throw Error("Approval already spent — single use means single use");
   if(row.status==="expired") throw Error("Approval expired");
+  // an approved request is good until its expiry too: approving does not make it last forever
+  if(row.expires<=now()){
+    run("UPDATE approvals SET status='expired' WHERE id=? AND status='approved'",id);
+    append("approval.expired",actor,{id,action:row.action,after:"approved"});
+    throw Error("Approval expired");
+  }
   if(row.status!=="approved") throw Error(`Approval is ${row.status}`);
   // exact-args binding, ported from the writ doctrine: the operator approved
   // THESE arguments, not the action in general. a presented payload that

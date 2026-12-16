@@ -16,6 +16,7 @@ export function defineOSTool(tool) {
   // that may be repeated safely; model: runs a model; external: reaches
   // outside this machine
   if (!["read", "write", "idempotent", "model", "external"].includes(tool.effect)) throw Error(`${tool.name}: invalid effect`);
+  if (tool.pathsAre !== undefined && !["read", "written", "deleted"].includes(tool.pathsAre)) throw Error(`${tool.name}: invalid pathsAre`);
   if (tool.floor !== undefined && !["spend", "publish", "delete", "secrets", "send"].includes(tool.floor)) throw Error(`${tool.name}: invalid floor`);
   if (tools.has(tool.name)) throw Error(`Duplicate tool ${tool.name}`);
   tools.set(tool.name, Object.freeze({ ...tool, description: tool.description || "" }));

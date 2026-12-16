@@ -46,6 +46,25 @@ test("the page has no inline script, inline style, inline handlers or outside re
   assert.match(css, /:focus-visible/);
 });
 
+test("approval cards and jobs show what the gate says, and verdicts can be given", () => {
+  const js = fs.readFileSync(path.join(uiRoot, "app.js"), "utf8");
+  // the card shows who made the request and the gate's floor, and offers no Approve for a refused call
+  assert.match(js, /approval\.originText/);
+  assert.match(js, /approval\.origin === "agent"/);
+  assert.match(js, /approval\.floorClass/);
+  assert.match(js, /approval\.refusedByGate/);
+  assert.match(js, /if \(!approval\.refusedByGate\)[\s\S]{0,200}Approve/);
+  // a finished job: Mark verified / Mark invalid, once
+  assert.match(js, /Mark verified/);
+  assert.match(js, /Mark invalid/);
+  assert.match(js, /\/verdict`/);
+  assert.match(js, /job\.verdict/);
+  // the Agents screen: cert level, streak, effective mode
+  assert.match(js, /agent\.certLevel/);
+  assert.match(js, /currentStreak/);
+  assert.match(js, /agent\.effectiveMode/);
+});
+
 test("the screens and their controls are labelled", () => {
   for (const screen of ["chat", "approvals", "inbox", "library", "knowledge", "agents", "record", "settings"]) {
     assert.match(html, new RegExp(`id="screen-${screen}"`), screen);
@@ -75,8 +94,16 @@ test("the server serves the UI to the owner with the right types", async () => {
       if (expected) assert.match(res.headers.get("content-type"), expected, ref);
     }
     const traversal = await owner.get("/..%2Fpackage.json");
-    assert.ok([403, 404].includes(traversal.status));
+    assert.ok([400, 404].includes(traversal.status));
     assert.equal((await owner.get("/missing.js")).status, 404);
+    // a refused or malformed path answers a fixed message that never names a file-system path
+    for (const bad of ["/index.html%00.js", "/%00", "/..%2F..%2Fpackage.json", "/%E0%A4%A", "/app.js%00", "/ui%5C..%5C..%5Cpackage.json", "/C:%5Cwindows%5Cwin.ini"]) {
+      const res = await owner.get(bad);
+      assert.ok([400, 404].includes(res.status), `${bad} answered ${res.status}`);
+      assert.ok(!res.text.includes(uiRoot) && !res.text.includes(path.dirname(uiRoot)), `${bad} named a path: ${res.text}`);
+      assert.doesNotMatch(res.text, /[A-Za-z]:\\|\/ui\/|ENOENT|EISDIR|ERR_/, `${bad}: ${res.text}`);
+      assert.match(res.headers.get("content-type"), /application\/json/);
+    }
   } finally {
     await server.shutdown();
   }

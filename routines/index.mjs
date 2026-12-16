@@ -40,6 +40,7 @@ export function getRoutine(id) { return row(get("SELECT * FROM routines WHERE id
 /** Create a routine. `by` is who asked: the owner, or an agent for itself. */
 export function createRoutine({ agent, name, instructions, schedule, threadId = null, by }, clock = () => new Date()) {
   if (!getAgent(agent)) throw new Error(`unknown agent ${agent}`);
+  if (agent === "kernel" || agent === "operator") throw new Error("routines run as an agent, never as the kernel or the owner");
   if (by !== "operator" && by !== agent) throw new Error("an agent may create routines only for itself");
   if (!name?.trim() || !instructions?.trim()) throw new Error("a routine needs a name and instructions");
   const s = validateSchedule(schedule);

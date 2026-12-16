@@ -16,15 +16,16 @@ import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 import "../core/tools.mjs";
 import { callTool, listTools, getTool, actorCan } from "../core/kernel.mjs";
-import { all, kvGet, kvSet, home as coreHome } from "../core/store.mjs";
-import { listApprovals } from "../core/approvals.mjs";
-import { listGrants, addGrant, revokeGrant } from "../core/gate.mjs";
+import { all, get, kvGet, kvSet, home as coreHome } from "../core/store.mjs";
+import { listApprovals, getApproval } from "../core/approvals.mjs";
+import { listGrants, addGrant, revokeGrant, describeApproval } from "../core/gate.mjs";
+import { recordOwnerVerdict, verdictForJob } from "../core/verdicts.mjs";
 import { getAgent, listAgents, registerAgent } from "../core/agents.mjs";
 import { certLadder } from "../core/agencygate.mjs";
 import { verify as verifyLedger, list as listLedger, reconcileMirror, append as appendLedger } from "../core/ledger.mjs";
 import { verifyWal } from "../core/nvme.mjs";
 import { effectiveMode, MODES } from "../control/policy.mjs";
-import { createAuth, parseCookies, sessionCookie, clearSessionCookie, SESSION_COOKIE, LAUNCH_TTL_MS } from "./auth.mjs";
+import { createAuth, sessionFromRequest, sessionCookie, clearSessionCookie, LAUNCH_TTL_MS } from "./auth.mjs";
 
 export const VERSION = "0.1.0";
 export const MAX_BODY = 1024 * 1024;
@@ -52,8 +53,11 @@ const MIME = new Map([
   [".webmanifest", "application/manifest+json"],
 ]);
 
-// Field names whose values are never returned by the settings route.
-const SECRET_FIELD = /^(api[_-]?key|key|token|password|secret|access[_-]?token)$/i;
+// Field names whose values are never returned by the settings route, at any
+// depth (an MCP server's headers included). Everything under such a field is
+// redacted too.
+// "token" only as a credential's name (token, accessToken, auth_token), not a count (maxTokens)
+const SECRET_FIELD = /authorization|cookie|secret|password|passwd|api[-_]?key|^key$|bearer|^(access|refresh|auth|id|session|api|bot|bearer)?[-_]?tokens?$/i;
 const ID = /^[A-Za-z0-9_.:-]{1,200}$/;
 const LIBRARY_TOOLS = ["library_search", "library_page", "place_lookup", "query_knowledge", "knowledge_ingest"];
 
@@ -134,15 +138,17 @@ function isLoopbackAddress(host) {
   return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v4);
 }
 
-function hostnameOf(hostHeader) {
-  const raw = String(hostHeader || "").toLowerCase();
-  if (raw.startsWith("[")) return raw.slice(0, raw.indexOf("]") + 1);
-  return raw.split(":")[0];
-}
-
-function loopbackHostHeader(hostHeader) {
-  const name = hostnameOf(hostHeader);
-  return name === "localhost" || name.endsWith(".localhost") || name === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(name);
+/**
+ * The Host header names this server: exactly localhost, 127.x.y.z or [::1],
+ * with the port it listens on (no port means the scheme's default). Any other
+ * name, *.localhost included, could be a DNS-rebinding page and is refused.
+ */
+export function loopbackHostHeader(hostHeader, port, secure = false) {
+  const raw = String(hostHeader ?? "").trim().toLowerCase();
+  const match = /^(localhost|127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|\[::1\])(?::(\d{1,5}))?$/.exec(raw);
+  if (!match) return false;
+  const given = match[2] === undefined ? (secure ? 443 : 80) : Number(match[2]);
+  return port === undefined || given === Number(port);
 }
 
 /** Origin (else Referer) must name the same host the request was sent to. */
@@ -156,32 +162,39 @@ function originState(req) {
   try { return new URL(source).host.toLowerCase() === host ? "match" : "mismatch"; } catch { return "mismatch"; }
 }
 
-function redactSecrets(value) {
-  if (Array.isArray(value)) return value.map(redactSecrets);
+/**
+ * Settings as shown: a field whose key names a secret reads "set" or "not set"
+ * instead of its value. Under such a key, every value inside is redacted too.
+ */
+export function redactSecrets(value, secret = false) {
+  if (Array.isArray(value)) return value.map((v) => redactSecrets(v, secret));
   if (value && typeof value === "object") {
     const out = {};
-    for (const [key, v] of Object.entries(value)) {
-      if (SECRET_FIELD.test(key) && (v === null || typeof v !== "object")) out[key] = v === undefined || v === null || v === "" ? "not set" : "set";
-      else out[key] = redactSecrets(v);
-    }
+    for (const [key, v] of Object.entries(value)) out[key] = redactSecrets(v, secret || SECRET_FIELD.test(key));
     return out;
   }
-  return value;
+  if (!secret) return value;
+  return value === undefined || value === null || value === "" ? "not set" : "set";
 }
 
-/** Incoming settings: a secret field reading "set" keeps the stored value; "not set" or "" clears it. */
-function mergeSecrets(incoming, stored) {
-  if (Array.isArray(incoming)) return incoming.map((v, i) => mergeSecrets(v, Array.isArray(stored) ? stored[i] : undefined));
+/**
+ * Incoming settings: a secret value reading "set" keeps the stored value;
+ * "not set" or "" clears it; anything else replaces it.
+ */
+export function mergeSecrets(incoming, stored, secret = false) {
+  if (Array.isArray(incoming)) return incoming.map((v, i) => mergeSecrets(v, Array.isArray(stored) ? stored[i] : undefined, secret));
   if (incoming && typeof incoming === "object") {
     const out = {};
+    const from = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
     for (const [key, v] of Object.entries(incoming)) {
-      if (SECRET_FIELD.test(key) && (v === null || typeof v !== "object")) {
-        if (v === "set") { if (stored && typeof stored === "object" && stored[key] !== undefined && stored[key] !== "") out[key] = stored[key]; }
-        else if (v !== "not set" && v !== "" && v !== null && v !== undefined) out[key] = v;
-      } else out[key] = mergeSecrets(v, stored && typeof stored === "object" ? stored[key] : undefined);
+      const value = mergeSecrets(v, from[key], secret || SECRET_FIELD.test(key));
+      if (value !== undefined) out[key] = value;
     }
     return out;
   }
+  if (!secret) return incoming;
+  if (incoming === "set") return stored !== undefined && stored !== "" && (stored === null || typeof stored !== "object") ? stored : undefined;
+  if (incoming === "not set" || incoming === "" || incoming === null || incoming === undefined) return undefined;
   return incoming;
 }
 
@@ -199,7 +212,13 @@ function timeOf(value) {
 
 // ---------------------------------------------------------------- views
 
-/** Approvals with the tool, exact arguments, the agent, the reason it asked and whether it is a floor. */
+/**
+ * Approvals with the tool, exact arguments and agent, and what the gate says
+ * about the call (core/gate.mjs describeApproval): who made the request, why,
+ * its floor, and whether the gate would refuse the call outright. Those are
+ * worked out from the call itself, so an agent cannot make its own request
+ * look safer than it is.
+ */
 export function approvalViews(rows) {
   const meta = new Map();
   const ids = rows.map((r) => r.id);
@@ -216,16 +235,22 @@ export function approvalViews(rows) {
   return rows.map((row) => {
     const tool = row.action.startsWith("tool.") ? row.action.slice(5) : null;
     const m = meta.get(row.id);
-    const floorClass = m?.floor ?? (tool ? getTool(tool)?.floor : null) ?? null;
+    let described;
+    try { described = describeApproval(row); }
+    catch (error) { described = { origin: "agent", originText: "the agent asked for this approval itself", reason: null, floor: null, refusedByGate: `the gate could not judge this call (${String(error.message || error).slice(0, 200)})` }; }
+    const floorClass = described.floor ?? null;
     return {
       id: row.id,
       tool,
       action: row.action,
       arguments: row.payload,
       agent: row.actor,
-      reason: m?.reason ?? null,
+      origin: described.origin,
+      originText: described.originText,
+      reason: described.reason ?? null,
       floor: Boolean(floorClass),
       floorClass,
+      refusedByGate: described.refusedByGate ?? null,
       grantKey: m?.grantKey ?? null,
       status: row.status,
       created: row.created,
@@ -290,7 +315,7 @@ function textOf(body, field = "text", max = 32768) {
 route("GET", "/api/session", async () => ({ owner: true, version: VERSION }));
 
 route("POST", "/api/logout", async ({ req, res, ctx }) => {
-  ctx.auth.endSession(parseCookies(req.headers.cookie)[SESSION_COOKIE]);
+  ctx.auth.endSession(sessionFromRequest(req));
   res.setHeader("set-cookie", clearSessionCookie({ secure: Boolean(req.socket.encrypted) }));
   return { loggedOut: true };
 });
@@ -328,11 +353,33 @@ route("POST", "/api/messages", async ({ ctx, body }) => {
 });
 
 // jobs
-route("GET", "/api/jobs", async ({ ctx, query }) => ({ jobs: (await ctx.runtime.listJobs(query.status ? { status: query.status } : {})) ?? [] }));
+/** A job with the owner's verdict on it, if any. */
+function withVerdict(job) {
+  if (!job || typeof job !== "object" || typeof job.id !== "string") return job;
+  const mark = verdictForJob(job.id);
+  if (!mark) return { ...job, verdict: null };
+  const row = get("SELECT verdict FROM adjudications WHERE id=?", mark.adjudication);
+  return { ...job, verdict: row?.verdict ?? "recorded", verdictAt: mark.created };
+}
+
+route("GET", "/api/jobs", async ({ ctx, query }) => ({ jobs: ((await ctx.runtime.listJobs(query.status ? { status: query.status } : {})) ?? []).map(withVerdict) }));
 route("GET", "/api/jobs/:id", async ({ ctx, params }) => {
   const job = await ctx.runtime.getJob(params.id);
   if (!job) throw httpError(404, "http/not-found", `No job ${params.id}`);
-  return { job };
+  return { job: withVerdict(job) };
+});
+// the owner's verdict on a finished job: the only way an agent's cert level, and so its mode, rises
+route("POST", "/api/jobs/:id/verdict", async ({ ctx, params, body }) => {
+  if (!["VERIFIED", "INVALID"].includes(body.verdict)) throw httpError(400, "http/invalid-input", 'verdict must be "VERIFIED" or "INVALID"');
+  if (body.note !== undefined && typeof body.note !== "string") throw httpError(400, "http/invalid-input", "note must be a string");
+  const job = await ctx.runtime.getJob(params.id);
+  if (!job) throw httpError(404, "http/not-found", `No job ${params.id}`);
+  if (job.status !== "completed") throw httpError(400, "verdict/not-completed", `Only a completed job can be judged; job ${params.id} is ${job.status}`);
+  if (typeof job.agent !== "string" || !getAgent(job.agent)) throw httpError(400, "verdict/unknown-agent", `Job ${params.id} has no registered agent`);
+  if (verdictForJob(job.id)) throw httpError(400, "verdict/already", `Job ${params.id} already has a verdict`);
+  const recorded = recordOwnerVerdict({ jobId: job.id, agent: job.agent, verdict: body.verdict, note: (body.note ?? "").slice(0, 1000), by: "operator", jobStatus: job.status });
+  ctx.bus.emit("event", { type: "verdict", jobId: job.id, agent: job.agent, verdict: body.verdict, level: recorded.cert.level });
+  return { verdict: { id: recorded.id, jobId: recorded.jobId, agent: recorded.agent, verdict: recorded.verdict }, cert: recorded.cert, agent: agentView(getAgent(job.agent)) };
 });
 route("POST", "/api/jobs/:id/cancel", async ({ ctx, params }) => ({ job: await ctx.runtime.cancelJob(params.id) }));
 
@@ -341,6 +388,11 @@ route("GET", "/api/approvals", async ({ query }) => ({ approvals: approvalViews(
 route("POST", "/api/approvals/:id/decide", async ({ ctx, params, body }) => {
   if (!["approved", "denied"].includes(body.decision)) throw httpError(400, "http/invalid-input", 'decision must be "approved" or "denied"');
   const reason = typeof body.reason === "string" ? body.reason.slice(0, 1000) : "";
+  if (body.decision === "approved") {
+    const current = getApproval(params.id);
+    const refused = current && current.status === "pending" ? approvalViews([current])[0].refusedByGate : null;
+    if (refused) throw httpError(400, "approval/refused-by-gate", `The gate refuses this call, so approving it would not let it run: ${refused}. Deny it instead.`);
+  }
   const approval = await tool("approval_decide", { id: params.id, actor: "operator", decision: body.decision, ...(reason ? { reason } : {}) });
   ctx.bus.emit("event", { type: "approval", id: params.id, status: approval.status, decision: body.decision });
   let runtime = { notified: true };
@@ -420,6 +472,15 @@ route("POST", "/api/knowledge/ingest", async ({ body }) => {
   return { httpStatus: 201, ingested: await tool("knowledge_ingest", input) };
 });
 
+// the knowledge base's embedder: keep the vectors for a new embedding model, or empty the store to re-index
+route("POST", "/api/knowledge/embedder", async ({ ctx, body }) => {
+  if (!["confirm", "reset"].includes(body.action)) throw httpError(400, "http/invalid-input", 'action must be "confirm" or "reset"');
+  if (typeof ctx.knowledgeEmbedder !== "function") throw httpError(503, "knowledge/unavailable", "The knowledge base's embedder cannot be changed in this build (no embedder action was given to the server)");
+  const embedder = await ctx.knowledgeEmbedder(body.action);
+  appendLedger("knowledge.embedder", "operator", { action: body.action, result: embedder?.after?.by ?? null, model: embedder?.model ?? null });
+  return { embedder };
+});
+
 // the record
 route("GET", "/api/ledger", async ({ query }) => ({
   ledger: listLedger({ limit: Number(query.limit) || 100, kind: query.kind || "", before: Number(query.before) || 0 }),
@@ -445,7 +506,7 @@ route("GET", "/api/inbox", async ({ ctx }) => {
     approvals: approvalViews(listApprovals({ status: "pending", limit: 200 })),
     waiting: jobs.filter((job) => /wait|review|paus|block/.test(status(job))),
     failed: jobs.filter((job) => /fail|error/.test(status(job))),
-    finished: jobs.filter((job) => /complet|done|succe|finish/.test(status(job)) && finishedAt(job) >= dayAgo),
+    finished: jobs.filter((job) => /complet|done|succe|finish/.test(status(job)) && finishedAt(job) >= dayAgo).map(withVerdict),
   };
 });
 
@@ -560,19 +621,23 @@ async function handleMcp(req, res, ctx) {
 
 // ---------------------------------------------------------------- static UI
 
+// Answers for a path the static server will not serve. Fixed text: never the
+// file-system path, never an error message from the file system.
+const BAD_PATH = { ok: false, error: { code: "http/bad-path", message: "Bad path" } };
+const NOT_FOUND = { ok: false, error: { code: "http/not-found", message: "Not found" } };
+
 async function serveStatic(req, res, pathname) {
   let clean;
-  try { clean = decodeURIComponent(pathname); } catch { return sendJson(res, 400, { ok: false, error: { code: "http/bad-path", message: "Bad path" } }); }
+  try { clean = decodeURIComponent(pathname); } catch { return sendJson(res, 400, BAD_PATH); }
+  // a null byte, a backslash, a drive letter, a dot segment or a control character is never a UI file
+  if (/[\x00-\x1f\x7f\\:]/.test(clean) || clean.split("/").some((part) => part === ".." || part === ".")) return sendJson(res, 400, BAD_PATH);
   if (clean === "/") clean = "/index.html";
   const file = path.resolve(uiRoot, `.${clean}`);
   const relative = path.relative(uiRoot, file);
-  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return sendJson(res, 403, { ok: false, error: { code: "http/path-refused", message: "Path refused" } });
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return sendJson(res, 400, BAD_PATH);
   let data;
   try { data = await fs.readFile(file); }
-  catch (error) {
-    if (error.code === "ENOENT" || error.code === "EISDIR") return sendJson(res, 404, { ok: false, error: { code: "http/not-found", message: "Not found" } });
-    throw error;
-  }
+  catch { return sendJson(res, 404, NOT_FOUND); }
   res.writeHead(200, { "content-type": MIME.get(path.extname(file).toLowerCase()) || "application/octet-stream", "content-length": data.length, "cache-control": "no-store" });
   res.end(req.method === "HEAD" ? undefined : data);
 }
@@ -586,11 +651,13 @@ async function serveStatic(req, res, pathname) {
  * @param {string} [options.home]     the home folder (owner.key lives here)
  * @param {() => number} [options.now] clock for auth (tests)
  * @param {number} [options.heartbeatMs] SSE heartbeat interval (15 s)
+ * @param {(action: "confirm"|"reset") => Promise<object>} [options.knowledgeEmbedder]
+ *   confirms or resets the knowledge store's embedder (POST /api/knowledge/embedder)
  */
-export function createServer({ runtime, settings = {}, home = coreHome, now = Date.now, heartbeatMs = 15_000 } = {}) {
+export function createServer({ runtime, settings = {}, home = coreHome, now = Date.now, heartbeatMs = 15_000, knowledgeEmbedder = null } = {}) {
   if (!runtime || typeof runtime.postMessage !== "function") throw Error("createServer needs a runtime (see docs/INTERFACES.md, Agent runtime)");
   const auth = createAuth({ home, now });
-  const ctx = { runtime, settings, auth, bus: new EventEmitter(), heartbeatMs, streams: new Set(), anyHost: false };
+  const ctx = { runtime, settings, auth, bus: new EventEmitter(), heartbeatMs, streams: new Set(), anyHost: false, knowledgeEmbedder };
   ctx.bus.setMaxListeners(0);
   runtime.events?.setMaxListeners?.(0);
 
@@ -603,7 +670,7 @@ export function createServer({ runtime, settings = {}, home = coreHome, now = Da
     const isRead = method === "GET" || method === "HEAD";
 
     // a loopback server answers only to loopback names (no DNS rebinding)
-    if (!ctx.anyHost && !loopbackHostHeader(req.headers.host)) return sendJson(res, 421, { ok: false, error: { code: "http/host-refused", message: "This server answers only to localhost, 127.0.0.1 or [::1]" } });
+    if (!ctx.anyHost && !loopbackHostHeader(req.headers.host, req.socket.localPort, Boolean(req.socket.encrypted))) return sendJson(res, 421, { ok: false, error: { code: "http/host-refused", message: "This server answers only to localhost, 127.0.0.1 or [::1]" } });
 
     if (isRead && pathname === "/health") return sendJson(res, 200, { ok: true });
     if (isRead && pathname === "/launch") return handleLaunch(req, res, url);
@@ -620,7 +687,7 @@ export function createServer({ runtime, settings = {}, home = coreHome, now = Da
 
     if (pathname === "/mcp") return handleMcp(req, res, ctx);
 
-    const session = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+    const session = sessionFromRequest(req);
     if (!auth.sessionValid(session)) {
       if (pathname.startsWith("/api/") || pathname === "/api") return sendJson(res, 401, { ok: false, error: { code: "auth/session-required", message: "Sign in with the launch link printed in the terminal" } });
       res.writeHead(302, { location: "/launch", "cache-control": "no-store" });
@@ -659,7 +726,7 @@ export function createServer({ runtime, settings = {}, home = coreHome, now = Da
       res.writeHead(302, { location: "/", "set-cookie": sessionCookie(session, { secure: Boolean(req.socket.encrypted) }), "cache-control": "no-store" });
       return res.end();
     }
-    if (!token && auth.sessionValid(parseCookies(req.headers.cookie)[SESSION_COOKIE])) {
+    if (!token && auth.sessionValid(sessionFromRequest(req))) {
       res.writeHead(302, { location: "/", "cache-control": "no-store" });
       return res.end();
     }

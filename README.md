@@ -11,8 +11,8 @@ Three rules hold everywhere:
 2. **One gate.** Every tool call by every agent (from chat, a background job, a routine, or an
    outside program over MCP) is decided by the same gate before it runs. There is no second path.
 3. **Autonomy is earned.** What an agent may do without asking is capped by verdicts in the record,
-   not by a setting. Some actions (spending, publishing, deleting outside the workspace, writing
-   secrets) always ask, whatever the agent has earned.
+   not by a setting: you mark its finished jobs verified or invalid. Publishing (pushes, package
+   publishes, deploys) and calls to payment services always ask, whatever the agent has earned.
 
 It is built from the owner's earlier work: **Fraymus Ultimate** (itself a modified Project NOMAD) for
 the product, and the **agentic-os-v1** trunk for the record and the approvals. See
@@ -26,7 +26,7 @@ the product, and the **agentic-os-v1** trunk for the record and the approvals. S
 | Knowledge base | Add text, Markdown or HTML; search it with citations; when nothing matches in time (8 s), the library is searched instead and the page is cited; a different embedding model is refused until you re-index or confirm |
 | Agents | Chat threads and background jobs; Ollama, OpenAI-compatible and Anthropic engines; 41 bundled skills (28 from Fraymus Ultimate, 13 from Hermes Agent), each scanned before loading; 34 load as shipped |
 | Tools | Library, knowledge, web search (your own SearXNG), web pages (with private addresses refused), Python and shell in a Docker sandbox with no network, short videos with FFmpeg, and your MCP servers |
-| Control | Modes plan / ask / smart / auto per agent, capped by its cert level; a shell classifier that refuses what it cannot understand; commands that are never allowed (deleting the system, formatting disks, shutting down); grants for exact commands or hosts, revocable |
+| Control | Modes plan / ask / smart / auto per agent, capped by its cert level; a shell classifier that asks about anything it cannot prove read-only; commands that are never allowed (deleting the system, formatting disks, shutting down); credential files and the system's own folder refused to every agent; grants for one exact command, a host or a tool, revocable |
 | Routines | Schedules (once, interval, daily, weekly, cron, in your time zone); each run is an ordinary job through the gate |
 | Record | Ledger, binary mirror, reconciliation, sealed archives, all verifiable from the Record screen |
 | Access | Signs in only through a one-time link printed in the terminal; listens on 127.0.0.1 unless you allow the network; outside agents use scoped tokens and can never approve |
@@ -79,19 +79,24 @@ and add `"kiwix": { "baseUrl": "http://127.0.0.1:8090" }`, `"searxng": { "baseUr
 agent asks for a tool
   → is it in the agent's tool list?            no → refused, recorded
   → never-allowed command (rm -rf /, mkfs …)?  yes → refused, recorded
-  → floor (spend, publish, delete, secrets)?   yes → waits for you, whatever the mode
+  → secret file or the system's own folder?    yes → refused, recorded
+  → floor (publishing, payment services)?      yes → waits for you, whatever the mode
   → the agent's mode (capped by cert level):
       plan   reads only
       ask    every write or outside call waits for you
-      smart  only risky calls wait; a grant covers an exact command or host
+      smart  only risky calls wait; a grant covers one exact command, host or tool
       auto   runs (except floors)
   → a call that waits creates an approval for these exact arguments;
     you approve it once, and only that exact call runs, once
   → the call and its result are ledger records
 ```
 
-A new agent has cert level 0, so it can use **plan** or **ask** only. It earns **smart** and **auto**
-through consecutive verified results; one invalid result sends it back to level 0.
+A new agent has cert level 0, so it can use **plan** or **ask** only. When one of its jobs finishes,
+mark it **verified** or **invalid**. Two verified jobs in a row allow **smart**, four allow **auto**;
+one invalid sends it back to level 0. (Checks the system runs itself come in a later release.)
+
+An agent can also ask you for an approval in advance, for a call to one of its own tools. The card
+says the agent asked, and shows the call's real risk and floor as the gate would have judged it.
 
 ## Layout
 
@@ -127,7 +132,13 @@ skip when they are not. CI runs the suite on Linux and Windows.
   records, and with file access can cut history back at a segment boundary without detection.
   Publishing the chain tip outside the machine is the planned fix.
 - **The shell classifier is deliberately narrow.** Commands it does not fully understand ask, so
-  smart mode asks more than you might expect; a grant for an exact command quietens it.
+  smart mode asks more than you might expect; a grant for an exact command quietens it. `sed` and
+  `awk` always ask, because their scripts can write files and run commands.
+- **The sign-in cookie is not tied to a port.** On plain HTTP on 127.0.0.1, another local web
+  server you visit in the same browser on a different port can receive it. Run untrusted local web
+  servers in another browser profile, or put Omni behind HTTPS.
+- **The knowledge base is shared by every agent.** Whatever one agent adds, all can search; so
+  nothing that looks like a credential is ever added, and credential files are refused.
 - **The skill guard is stricter than Hermes'**: 8 Fraymus skills are refused until you list them in
   `allowSkills`; their matches are descriptive text, checked by hand.
 - **Not in this release**: Hermes as an engine, account failover, the checks board, media

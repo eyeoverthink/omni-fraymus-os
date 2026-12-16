@@ -152,6 +152,10 @@ function onEvent(event) {
     if (state.screen === "approvals") attempt(loadApprovals);
     if (state.screen === "inbox") attempt(loadInbox);
   }
+  if (event.type === "verdict") {
+    if (state.screen === "agents") attempt(loadAgents);
+    if (state.screen === "inbox") attempt(loadInbox);
+  }
   if (["message", "job", "tool"].includes(event.type)) {
     if (state.screen === "chat") {
       attempt(loadThreads);
@@ -289,15 +293,21 @@ $("#composer-text").addEventListener("keydown", (event) => {
 
 // ------------------------------------------------------------------ approvals
 
+// The card shows what the gate says about the call (worked out on the server
+// from the call itself), never what the agent says about it.
 function approvalCard(approval, { decide = true } = {}) {
   const reasonId = `reason-${approval.id}`;
   const card = el("li", { class: "card" },
     el("h3", {}, el("code", {}, approval.tool || approval.action),
-      approval.floor ? el("span", { class: "badge floor", text: `Floor: ${approval.floorClass} (always asks)` }) : null,
+      approval.floorClass ? el("span", { class: "badge floor", text: `Floor: ${approval.floorClass} (always asks)` }) : null,
+      approval.origin === "agent" ? el("span", { class: "badge warn", text: "Asked by the agent" }) : null,
+      approval.refusedByGate ? el("span", { class: "badge floor", text: "The gate refuses this call" }) : null,
       el("span", { class: `badge ${approval.status === "pending" ? "warn" : "ok"}`, text: approval.status })),
     el("dl", { class: "facts" },
       el("dt", {}, "Agent"), el("dd", {}, approval.agent),
-      el("dt", {}, "Why it asked"), el("dd", {}, approval.reason || "not recorded"),
+      el("dt", {}, "Who made this request"), el("dd", {}, approval.originText || "not recorded"),
+      el("dt", {}, "Why the gate asks"), el("dd", {}, approval.reason || "not recorded"),
+      approval.refusedByGate ? [el("dt", {}, "Why it cannot be approved"), el("dd", {}, approval.refusedByGate)] : null,
       el("dt", {}, "Asked"), el("dd", {}, when(approval.created)),
       approval.status === "pending"
         ? [el("dt", {}, "Expires"), el("dd", {}, when(approval.expires))]
@@ -313,12 +323,15 @@ function approvalCard(approval, { decide = true } = {}) {
       if (state.screen === "approvals") await loadApprovals();
       if (state.screen === "inbox") await loadInbox();
     });
+    const buttons = el("div", { class: "row" });
+    // a call the gate refuses can never run: there is nothing to approve, only to deny
+    if (!approval.refusedByGate) buttons.append(el("button", { type: "button", onclick: () => decideWith("approved") }, `Approve ${approval.tool || ""}`.trim()));
+    else card.append(el("p", { class: "small" }, `Not approvable: ${approval.refusedByGate}`));
+    buttons.append(el("button", { type: "button", class: "deny", onclick: () => decideWith("denied") }, "Deny"));
     card.append(
       el("label", { for: reasonId }, "Note (optional)"),
       el("div", { class: "row" }, input),
-      el("div", { class: "row" },
-        el("button", { type: "button", onclick: () => decideWith("approved") }, `Approve ${approval.tool || ""}`.trim()),
-        el("button", { type: "button", class: "deny", onclick: () => decideWith("denied") }, "Deny")));
+      buttons);
   }
   return card;
 }
@@ -334,13 +347,31 @@ $("#approval-filter").addEventListener("change", () => attempt(loadApprovals));
 
 // ------------------------------------------------------------------ inbox
 
+/** For a completed job: the owner's verdict, given once. It raises or resets the agent's cert level. */
+function verdictControls(job) {
+  if (job.status !== "completed") return null;
+  if (job.verdict) return el("p", { class: "small" }, el("span", { class: `badge ${job.verdict === "VERIFIED" ? "ok" : "floor"}` }, job.verdict === "VERIFIED" ? "Marked verified" : "Marked invalid"));
+  const row = el("div", { class: "row" });
+  const give = (verdict) => attempt(async () => {
+    for (const button of row.querySelectorAll("button")) button.disabled = true;
+    const out = await api(`/api/jobs/${encodeURIComponent(job.id)}/verdict`, { method: "POST", body: { verdict } });
+    notice(`${verdict === "VERIFIED" ? "Marked verified" : "Marked invalid"}. ${out.verdict.agent}: cert level ${out.cert.level}, streak ${out.cert.currentStreak}.`);
+    clear(row).append(el("span", { class: `badge ${verdict === "VERIFIED" ? "ok" : "floor"}` }, verdict === "VERIFIED" ? "Marked verified" : "Marked invalid"));
+  }).finally(() => { for (const button of row.querySelectorAll("button")) button.disabled = false; });
+  row.append(
+    el("button", { type: "button", class: "quiet", onclick: () => give("VERIFIED") }, "Mark verified"),
+    el("button", { type: "button", class: "deny", onclick: () => give("INVALID") }, "Mark invalid"));
+  return row;
+}
+
 function jobItem(job) {
   return el("li", {},
     el("strong", {}, job.title || job.kind || `Job ${job.id}`), " ",
     el("span", { class: "badge" }, job.status), " ",
     el("span", { class: "muted small" }, [job.agent, when(job.finished ?? job.finishedAt ?? job.updated ?? job.created)].filter(Boolean).join(" · ")),
     job.error ? el("p", { class: "small" }, String(job.error?.message ?? job.error)) : null,
-    job.threadId ? el("p", { class: "small" }, el("a", { href: "#chat", onclick: () => { state.threadId = job.threadId; } }, "Open the conversation")) : null);
+    job.threadId ? el("p", { class: "small" }, el("a", { href: "#chat", onclick: () => { state.threadId = job.threadId; } }, "Open the conversation")) : null,
+    verdictControls(job));
 }
 
 async function loadInbox() {
@@ -456,7 +487,7 @@ function agentCard(agent, modes) {
     el("h3", {}, agent.id, el("span", { class: "muted small" }, agent.role)),
     agent.description ? el("p", { class: "small" }, agent.description) : null,
     el("dl", { class: "facts" },
-      el("dt", {}, "Cert level"), el("dd", {}, `${agent.certLevel} (streak ${agent.cert?.currentStreak ?? 0})`),
+      el("dt", {}, "Cert level"), el("dd", {}, `${agent.certLevel} (streak ${agent.cert?.currentStreak ?? 0}, best ${agent.cert?.bestStreak ?? 0}; raised by the verdicts you give finished jobs)`),
       el("dt", {}, "Requested mode"), el("dd", {}, agent.requestedMode),
       el("dt", {}, "Effective mode"), el("dd", {}, agent.effectiveMode, agent.modeLowered ? el("span", { class: "muted small" }, ` (${agent.modeLowered})`) : null),
       el("dt", {}, "Tools"), el("dd", { class: "small" }, agent.defaultTools.join(", ") || "none")),

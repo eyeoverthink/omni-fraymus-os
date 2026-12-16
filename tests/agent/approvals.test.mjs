@@ -129,7 +129,7 @@ test("a tool outside the agent's defaultTools is denied, and the model is told",
   await runtime.idle();
   assert.equal(runtime.getJob(jobId).status, "completed");
   assert.deepEqual(engines.narrow.seen[0].tools, ["note_read"], "only its own tools are offered");
-  assert.match(lastTool(engines.narrow.seen[1].messages).content, /Not allowed: agent narrow may not use the tool secret_tool/);
+  assert.match(lastTool(engines.narrow.seen[1].messages).content, /Not allowed: agent narrow may not use the tool secret_tool|Not run: secret_tool is not one of the tools available to you/);
 });
 
 test("recover(): a job left running goes to review, with a ledger record, and is not replayed", async () => {

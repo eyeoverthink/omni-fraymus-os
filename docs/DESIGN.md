@@ -87,8 +87,9 @@ Built on the core's approvals (kwant packages 36 to 38, written independently):
   outside the workspace, writing secrets, publishing anything outside the machine.
 - **Grants**: "always allow" for a non-floor key (tool, program, host), stored as ledger records,
   revocable.
-- **Parking**: a card waits a bounded time; the turn goes on without the call; a later Allow runs
-  that exact call once.
+- **Waiting**: a call that asks puts its job in `waiting_approval`; the owner's decision continues
+  it (approved: that exact call runs once; denied or expired: the model is told it did not run).
+  A sweep continues jobs whose approval expired while nobody was looking.
 
 ### 4.3 engines
 
@@ -113,8 +114,8 @@ The engine never runs a tool itself; it asks the agent runtime, which calls `cal
 - **The turn loop**: rounds capped (6 for a reply, 12 for a task), calls capped (24 per job), tool
   results cut to a budget, old results shortened when the context fills, one final call with no
   tools after the last round.
-- **Recovery**: an interrupted job is reopened from the ledger; a step that was running goes to
-  review unless its tool is idempotent.
+- **Recovery**: a job interrupted by a stop goes to review; it is never replayed, because what its
+  running step had already done is not known.
 - **Profiles**: a profile is a persona and a tool filter (Fraymus' duet, dot, grok, claude), within
   the agent's mode.
 - **Skills**: SKILL.md folders (Fraymus and Hermes use the same shape). The catalogue goes into the
